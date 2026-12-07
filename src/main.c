@@ -1,14 +1,20 @@
 #include <adwaita.h>
 #include "window.h"
 #include "database.h"
+#include "decorations.h"
+
+static void
+register_icons (void)
+{
+  GtkIconTheme *theme = gtk_icon_theme_get_for_display (gdk_display_get_default ());
+  gtk_icon_theme_add_resource_path (theme, "/org/cuali/icons");
+}
 
 static void
 activate (GtkApplication *app,
           gpointer        user_data)
 {
-  GtkIconTheme *theme = gtk_icon_theme_get_for_display (gdk_display_get_default ());
-  gtk_icon_theme_add_search_path (theme, "./icons");
-  gtk_icon_theme_add_resource_path (theme, "/org/cuali/icons");
+  register_icons ();
   window_init(app);
 }
 
@@ -26,6 +32,7 @@ open (GApplication  *app,
       const char    *hint,
       gpointer       user_data)
 {
+  register_icons ();
   if (n_files > 0) {
     char *path = g_file_get_path (files[0]);
     window_init_with_file (GTK_APPLICATION (app), path);
@@ -41,6 +48,7 @@ main (int    argc,
 {
   g_autoptr (AdwApplication) app = NULL;
 
+  cuali_decorations_configure ();
   app = adw_application_new ("org.cuali.CualiGTK", G_APPLICATION_HANDLES_OPEN);
 
   g_signal_connect (app, "activate", G_CALLBACK (activate), NULL);

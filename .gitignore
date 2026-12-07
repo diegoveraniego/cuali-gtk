@@ -2,6 +2,11 @@
 *.o
 cuali-gtk
 cuali-cli
+tests/test_database
+tests/test_exporter
+tests/test_decorations
+core
+core.*
 
 # AppImage builds
 *.AppImage

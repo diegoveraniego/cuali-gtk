@@ -5,21 +5,71 @@
 static sqlite3 *db = NULL;
 static char *current_db_path = NULL;
 
-bool db_init(const char *path) {
-    if (db) {
-        sqlite3_close(db);
-        db = NULL;
+/* Keep multi-table edits atomic.  A failed prepare, step, or commit must not
+ * leave half of a researcher's coding in the database. */
+static bool
+db_exec_sql (const char *sql)
+{
+    return sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK;
+}
+
+static bool
+db_exec_ints (const char *sql, const int *values, int count)
+{
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK)
+        return false;
+    bool ok = true;
+    for (int i = 0; i < count; i++) {
+        if (sqlite3_bind_int(stmt, i + 1, values[i]) != SQLITE_OK) {
+            ok = false;
+            break;
+        }
     }
+    if (ok)
+        ok = sqlite3_step(stmt) == SQLITE_DONE;
+    if (sqlite3_finalize(stmt) != SQLITE_OK)
+        ok = false;
+    return ok;
+}
+
+static bool
+db_finish_transaction (bool ok)
+{
+    if (ok && db_exec_sql("COMMIT;"))
+        return true;
+    db_exec_sql("ROLLBACK;");
+    return false;
+}
+
+static bool db_init_candidate(const char *path) {
+    if (!path || !*path) return false;
+    db_close ();
 
     int rc = sqlite3_open(path, &db);
-    if (rc == SQLITE_OK) {
-        g_free(current_db_path);
-        current_db_path = g_strdup(path);
-    }
     if (rc != SQLITE_OK) {
-        fprintf(stderr, "Cannot open database: %s\n", sqlite3_errmsg(db));
+        fprintf(stderr, "Cannot open database: %s\n", db ? sqlite3_errmsg(db) : "out of memory");
+        db_close ();
         return false;
     }
+
+    /* Do not add Cuali tables to an unrelated SQLite database selected by
+     * mistake. An empty file is still a valid new-project destination. */
+    sqlite3_stmt *schema = NULL;
+    rc = sqlite3_prepare_v2 (db,
+        "SELECT COUNT(*), SUM(CASE WHEN name IN "
+        "('projects','documents','tags','highlights','highlight_tags') THEN 1 ELSE 0 END) "
+        "FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';",
+        -1, &schema, NULL);
+    if (rc != SQLITE_OK || sqlite3_step (schema) != SQLITE_ROW ||
+        (sqlite3_column_int (schema, 0) > 0 && sqlite3_column_int (schema, 1) != 5)) {
+        fprintf(stderr, "Not a Cuali/Taguette project database: %s\n", path);
+        sqlite3_finalize (schema);
+        db_close ();
+        return false;
+    }
+    sqlite3_finalize (schema);
+    current_db_path = g_strdup (path);
 
     const char *sql = 
         "CREATE TABLE IF NOT EXISTS projects ("
@@ -62,6 +112,7 @@ bool db_init(const char *path) {
     if (rc != SQLITE_OK) {
         fprintf(stderr, "SQL error: %s\n", err_msg);
         sqlite3_free(err_msg);
+        db_close ();
         return false;
     }
 
@@ -76,37 +127,63 @@ bool db_init(const char *path) {
     if (rc != SQLITE_OK) {
         fprintf(stderr, "SQL error creating indexes: %s\n", err_msg);
         sqlite3_free(err_msg);
+        db_close ();
         return false;
     }
 
+    if (!db_exec_sql ("PRAGMA foreign_keys=ON;")) {
+        db_close ();
+        return false;
+    }
     sqlite3_exec(db, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL);
     sqlite3_exec(db, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
     sqlite3_exec(db, "PRAGMA cache_size=-32000;", NULL, NULL, NULL); /* 32 MB */
     sqlite3_exec(db, "PRAGMA temp_store=MEMORY;", NULL, NULL, NULL);
 
     /* Migración: añadir color a tags si no existe */
-    sqlite3_stmt *check_col;
-    bool has_color = false;
-    if (sqlite3_prepare_v2(db, "SELECT 1 FROM pragma_table_info('tags') WHERE name='color';", -1, &check_col, NULL) == SQLITE_OK) {
-        has_color = (sqlite3_step(check_col) == SQLITE_ROW);
-        sqlite3_finalize(check_col);
+    sqlite3_stmt *check_col = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM pragma_table_info('tags') WHERE name='color';", -1, &check_col, NULL) != SQLITE_OK) {
+        db_close ();
+        return false;
     }
-    if (!has_color) {
-        sqlite3_exec(db, "ALTER TABLE tags ADD COLUMN color TEXT;", NULL, NULL, NULL);
+    bool has_color = sqlite3_step (check_col) == SQLITE_ROW;
+    sqlite3_finalize (check_col);
+    if (!has_color && !db_exec_sql ("ALTER TABLE tags ADD COLUMN color TEXT;")) {
+        db_close ();
+        return false;
     }
 
     /* Migration: add memo to highlights if missing */
-    sqlite3_stmt *check_memo;
-    bool has_memo = false;
-    if (sqlite3_prepare_v2(db, "SELECT 1 FROM pragma_table_info('highlights') WHERE name='memo';", -1, &check_memo, NULL) == SQLITE_OK) {
-        has_memo = (sqlite3_step(check_memo) == SQLITE_ROW);
-        sqlite3_finalize(check_memo);
+    sqlite3_stmt *check_memo = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM pragma_table_info('highlights') WHERE name='memo';", -1, &check_memo, NULL) != SQLITE_OK) {
+        db_close ();
+        return false;
     }
-    if (!has_memo) {
-        sqlite3_exec(db, "ALTER TABLE highlights ADD COLUMN memo TEXT;", NULL, NULL, NULL);
+    bool has_memo = sqlite3_step (check_memo) == SQLITE_ROW;
+    sqlite3_finalize (check_memo);
+    if (!has_memo && !db_exec_sql ("ALTER TABLE highlights ADD COLUMN memo TEXT;")) {
+        db_close ();
+        return false;
     }
 
     return true;
+}
+
+bool db_init(const char *path) {
+    sqlite3 *previous_db = db;
+    char *previous_path = current_db_path;
+    db = NULL;
+    current_db_path = NULL;
+
+    bool ok = db_init_candidate (path);
+    if (ok) {
+        if (previous_db) sqlite3_close_v2 (previous_db);
+        g_free (previous_path);
+    } else {
+        db = previous_db;
+        current_db_path = previous_path;
+    }
+    return ok;
 }
 
 void db_close(void) {
@@ -114,6 +191,7 @@ void db_close(void) {
         sqlite3_close(db);
         db = NULL;
     }
+    g_clear_pointer (&current_db_path, g_free);
 }
 
 bool db_project_add(const char *name, const char *description) {
@@ -376,75 +454,57 @@ bool db_highlight_get_offsets(int highlight_id, int *start, int *end) {
 }
 
 bool db_highlights_shift_offsets(int document_id, int from_offset, int delta) {
-    if (!db) return false;
-    sqlite3_stmt *stmt;
+    if (!db || document_id < 0 || from_offset < 0) return false;
+    if (delta == 0) return true;
+    if (!db_exec_sql("BEGIN TRANSACTION;")) return false;
+
+    if (delta < 0) {
+        gint64 delete_end = (gint64)from_offset - (gint64)delta;
+        if (delete_end > G_MAXINT) return db_finish_transaction(false);
+        int end = (int)delete_end;
+        bool ok =
+            /* A fully deleted quote is retained for review, but has no range. */
+            db_exec_ints("UPDATE highlights SET start_offset=?, end_offset=? "
+                         "WHERE document_id=? AND start_offset>=? AND start_offset<? AND end_offset<=?;",
+                         (int[]){from_offset, from_offset, document_id, from_offset, end, end}, 6) &&
+            /* Starts before the deletion and ends inside it. */
+            db_exec_ints("UPDATE highlights SET end_offset=? "
+                         "WHERE document_id=? AND start_offset<? AND end_offset>? AND end_offset<=?;",
+                         (int[]){from_offset, document_id, from_offset, from_offset, end}, 5) &&
+            /* Starts inside the deletion but continues afterwards. */
+            db_exec_ints("UPDATE highlights SET start_offset=?, end_offset=end_offset+? "
+                         "WHERE document_id=? AND start_offset>=? AND start_offset<? AND end_offset>?;",
+                         (int[]){from_offset, delta, document_id, from_offset, end, end}, 6) &&
+            /* Contains the whole deleted range. */
+            db_exec_ints("UPDATE highlights SET end_offset=end_offset+? "
+                         "WHERE document_id=? AND start_offset<? AND end_offset>?;",
+                         (int[]){delta, document_id, from_offset, end}, 4) &&
+            /* Entirely after the deleted range. This must run last. */
+            db_exec_ints("UPDATE highlights SET start_offset=start_offset+?, end_offset=end_offset+? "
+                         "WHERE document_id=? AND start_offset>=?;",
+                         (int[]){delta, delta, document_id, end}, 4);
+        return db_finish_transaction(ok);
+    }
+
     const char *sql = "UPDATE highlights "
                       "SET start_offset = start_offset + ?, "
                       "    end_offset = end_offset + ? "
                       "WHERE document_id = ? AND start_offset >= ?;";
-
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
-        fprintf(stderr, "Failed to prepare statement for shifting offsets: %s\n", sqlite3_errmsg(db));
-        return false;
-    }
-
-    sqlite3_bind_int(stmt, 1, delta);
-    sqlite3_bind_int(stmt, 2, delta);
-    sqlite3_bind_int(stmt, 3, document_id);
-    sqlite3_bind_int(stmt, 4, from_offset);
-
-    bool success = (sqlite3_step(stmt) == SQLITE_DONE);
-    if (!success) {
-        fprintf(stderr, "Failed to execute statement for shifting offsets: %s\n", sqlite3_errmsg(db));
-    }
-    sqlite3_finalize(stmt);
-
-    // Also update highlights that contain the edit
     const char *sql_contain = "UPDATE highlights "
                               "SET end_offset = end_offset + ? "
                               "WHERE document_id = ? AND start_offset < ? AND end_offset >= ?;";
-    
-    if (sqlite3_prepare_v2(db, sql_contain, -1, &stmt, NULL) != SQLITE_OK) {
-        fprintf(stderr, "Failed to prepare statement for shifting contained offsets: %s\n", sqlite3_errmsg(db));
-        return false;
-    }
-    sqlite3_bind_int(stmt, 1, delta);
-    sqlite3_bind_int(stmt, 2, document_id);
-    sqlite3_bind_int(stmt, 3, from_offset);
-    sqlite3_bind_int(stmt, 4, from_offset);
-    
-    if (sqlite3_step(stmt) != SQLITE_DONE) {
-         fprintf(stderr, "Failed to execute statement for shifting contained offsets: %s\n", sqlite3_errmsg(db));
-    }
-    sqlite3_finalize(stmt);
-
-    return success;
+    int subsequent[] = {delta, delta, document_id, from_offset};
+    int containing[] = {delta, document_id, from_offset, from_offset};
+    bool ok = db_exec_ints(sql, subsequent, 4) &&
+              db_exec_ints(sql_contain, containing, 4);
+    return db_finish_transaction(ok);
 }
 
 bool db_highlight_delete(int highlight_id) {
-    if (!db) return false;
-    sqlite3_exec(db, "BEGIN TRANSACTION;", NULL, NULL, NULL);
-
-    sqlite3_stmt *stmt;
-    const char *sql1 = "DELETE FROM highlight_tags WHERE highlight_id = ?;";
-    if (sqlite3_prepare_v2(db, sql1, -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_int(stmt, 1, highlight_id);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
-    }
-
-    const char *sql2 = "DELETE FROM highlights WHERE id = ?;";
-    if (sqlite3_prepare_v2(db, sql2, -1, &stmt, NULL) != SQLITE_OK) {
-        sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
-        return false;
-    }
-    
-    sqlite3_bind_int(stmt, 1, highlight_id);
-    bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
-    sqlite3_finalize(stmt);
-
-    sqlite3_exec(db, ok ? "COMMIT;" : "ROLLBACK;", NULL, NULL, NULL);
-    return ok;
+    if (!db || highlight_id < 0 || !db_exec_sql("BEGIN TRANSACTION;")) return false;
+    bool ok = db_exec_ints("DELETE FROM highlight_tags WHERE highlight_id = ?;", &highlight_id, 1) &&
+              db_exec_ints("DELETE FROM highlights WHERE id = ?;", &highlight_id, 1);
+    return db_finish_transaction(ok);
 }
 
 sqlite3_stmt* db_documents_get_all(int project_id) {
@@ -462,156 +522,73 @@ bool db_is_open(void) {
 }
 
 bool db_document_delete(int document_id) {
-    sqlite3_stmt *stmt;
-    const char *sql = "DELETE FROM documents WHERE id = ?;";
-    
-    // First delete associated highlights
-    sqlite3_exec(db, "BEGIN TRANSACTION;", NULL, NULL, NULL);
-    
-    // Delete highlight_tags for highlights of this document
-    const char *sql_ht = "DELETE FROM highlight_tags WHERE highlight_id IN (SELECT id FROM highlights WHERE document_id = ?);";
-    if (sqlite3_prepare_v2(db, sql_ht, -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_int(stmt, 1, document_id);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
-    }
-    
-    // Delete highlights
-    const char *sql_h = "DELETE FROM highlights WHERE document_id = ?;";
-    if (sqlite3_prepare_v2(db, sql_h, -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_int(stmt, 1, document_id);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
-    }
-
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
-        sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
-        return false;
-    }
-    
-    sqlite3_bind_int(stmt, 1, document_id);
-    bool success = (sqlite3_step(stmt) == SQLITE_DONE);
-    sqlite3_finalize(stmt);
-    
-    sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
-    return success;
+    if (!db || document_id < 0 || !db_exec_sql("BEGIN TRANSACTION;")) return false;
+    bool ok = db_exec_ints("DELETE FROM highlight_tags WHERE highlight_id IN "
+                           "(SELECT id FROM highlights WHERE document_id = ?);", &document_id, 1) &&
+              db_exec_ints("DELETE FROM highlights WHERE document_id = ?;", &document_id, 1) &&
+              db_exec_ints("DELETE FROM documents WHERE id = ?;", &document_id, 1);
+    return db_finish_transaction(ok);
 }
 
 bool db_tag_delete(int tag_id) {
-    sqlite3_stmt *stmt;
-    
-    sqlite3_exec(db, "BEGIN TRANSACTION;", NULL, NULL, NULL);
-    
-    // Delete links
-    const char *sql_ht = "DELETE FROM highlight_tags WHERE tag_id = ?;";
-    if (sqlite3_prepare_v2(db, sql_ht, -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_int(stmt, 1, tag_id);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
-    }
-    
-    const char *sql = "DELETE FROM tags WHERE id = ?;";
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
-        sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
-        return false;
-    }
-    
-    sqlite3_bind_int(stmt, 1, tag_id);
-    bool success = (sqlite3_step(stmt) == SQLITE_DONE);
-    sqlite3_finalize(stmt);
-    
-    sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
-    return success;
+    if (!db || tag_id < 0 || !db_exec_sql("BEGIN TRANSACTION;")) return false;
+    bool ok = db_exec_ints("DELETE FROM highlight_tags WHERE tag_id = ?;", &tag_id, 1) &&
+              db_exec_ints("DELETE FROM tags WHERE id = ?;", &tag_id, 1);
+    return db_finish_transaction(ok);
 }
 
 bool db_tag_merge(int old_tag_id, int new_tag_id) {
-    if (!db) return false;
-    sqlite3_exec(db, "BEGIN TRANSACTION;", NULL, NULL, NULL);
-    sqlite3_stmt *stmt;
-    
-    // 1. Update OR IGNORE (handles cases where highlight doesn't have the new tag)
-    const char *sql_update = "UPDATE OR IGNORE highlight_tags SET tag_id = ? WHERE tag_id = ?;";
-    if (sqlite3_prepare_v2(db, sql_update, -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_int(stmt, 1, new_tag_id);
-        sqlite3_bind_int(stmt, 2, old_tag_id);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
-    }
-    
-    // 2. Delete remaining old tags (cases where highlight already had the new tag, so UPDATE was ignored)
-    const char *sql_del_ht = "DELETE FROM highlight_tags WHERE tag_id = ?;";
-    if (sqlite3_prepare_v2(db, sql_del_ht, -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_int(stmt, 1, old_tag_id);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
-    }
-    
-    // 3. Delete old tag itself
-    const char *sql_del_t = "DELETE FROM tags WHERE id = ?;";
-    if (sqlite3_prepare_v2(db, sql_del_t, -1, &stmt, NULL) != SQLITE_OK) {
-        sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    if (!db || old_tag_id < 0 || new_tag_id < 0 || old_tag_id == new_tag_id)
         return false;
-    }
-    sqlite3_bind_int(stmt, 1, old_tag_id);
-    bool success = (sqlite3_step(stmt) == SQLITE_DONE);
-    sqlite3_finalize(stmt);
-    
-    sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
-    return success;
+    /* A merge across projects would silently move the researcher's coding. */
+    sqlite3_stmt *check = NULL;
+    const char *check_sql = "SELECT COUNT(*), COUNT(DISTINCT project_id) FROM tags "
+                            "WHERE id IN (?, ?);";
+    if (sqlite3_prepare_v2(db, check_sql, -1, &check, NULL) != SQLITE_OK)
+        return false;
+    sqlite3_bind_int(check, 1, old_tag_id);
+    sqlite3_bind_int(check, 2, new_tag_id);
+    bool same_project = sqlite3_step(check) == SQLITE_ROW &&
+                        sqlite3_column_int(check, 0) == 2 &&
+                        sqlite3_column_int(check, 1) == 1;
+    sqlite3_finalize(check);
+    if (!same_project || !db_exec_sql("BEGIN TRANSACTION;")) return false;
+
+    int ids[] = {new_tag_id, old_tag_id};
+    bool ok = db_exec_ints("UPDATE OR IGNORE highlight_tags SET tag_id = ? WHERE tag_id = ?;", ids, 2) &&
+              db_exec_ints("DELETE FROM highlight_tags WHERE tag_id = ?;", &old_tag_id, 1) &&
+              db_exec_ints("DELETE FROM tags WHERE id = ?;", &old_tag_id, 1);
+    return db_finish_transaction(ok);
+}
+
+static bool db_project_clear(int project_id, bool include_documents) {
+    if (!db || project_id < 0 || !db_exec_sql("BEGIN TRANSACTION;")) return false;
+    /* Select by highlight as well as tag: older Taguette databases can contain
+     * links to deleted tags, and those links must go with their highlights. */
+    bool ok = db_exec_ints("DELETE FROM highlight_tags WHERE highlight_id IN "
+                           "(SELECT h.id FROM highlights h JOIN documents d ON d.id = h.document_id "
+                           "WHERE d.project_id = ?) OR tag_id IN "
+                           "(SELECT id FROM tags WHERE project_id = ?);",
+                           (int[]){project_id, project_id}, 2) &&
+              db_exec_ints("DELETE FROM highlights WHERE document_id IN "
+                           "(SELECT id FROM documents WHERE project_id = ?);", &project_id, 1) &&
+              db_exec_ints("DELETE FROM tags WHERE project_id = ?;", &project_id, 1);
+    if (ok && include_documents)
+        ok = db_exec_ints("DELETE FROM documents WHERE project_id = ?;", &project_id, 1);
+    return db_finish_transaction(ok);
 }
 
 bool db_project_clear_tags(int project_id) {
-    if (!db) return false;
-    sqlite3_exec(db, "BEGIN TRANSACTION;", NULL, NULL, NULL);
-
-    sqlite3_stmt *stmt;
-    
-    const char *sql_ht = "DELETE FROM highlight_tags WHERE tag_id IN (SELECT id FROM tags WHERE project_id = ?);";
-    if (sqlite3_prepare_v2(db, sql_ht, -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_int(stmt, 1, project_id);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
-    }
-    
-    const char *sql_h = "DELETE FROM highlights WHERE document_id IN (SELECT id FROM documents WHERE project_id = ?);";
-    if (sqlite3_prepare_v2(db, sql_h, -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_int(stmt, 1, project_id);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
-    }
-
-    const char *sql_t = "DELETE FROM tags WHERE project_id = ?;";
-    if (sqlite3_prepare_v2(db, sql_t, -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_int(stmt, 1, project_id);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
-    }
-    
-    sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
-    return true;
+    return db_project_clear(project_id, false);
 }
 
 bool db_project_clear_data(int project_id) {
-    if (!db) return false;
-    db_project_clear_tags(project_id);
-    
-    sqlite3_exec(db, "BEGIN TRANSACTION;", NULL, NULL, NULL);
-    sqlite3_stmt *stmt;
-    
-    const char *sql_d = "DELETE FROM documents WHERE project_id = ?;";
-    if (sqlite3_prepare_v2(db, sql_d, -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_int(stmt, 1, project_id);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
-    }
-    
-    sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
-    return true;
+    return db_project_clear(project_id, true);
 }
 
 sqlite3_stmt* db_highlights_get_for_document(int document_id) {
     sqlite3_stmt *stmt;
-    const char *sql = "SELECT start_offset, end_offset, id FROM highlights WHERE document_id = ?;";
+    const char *sql = "SELECT start_offset, end_offset, id, snippet FROM highlights WHERE document_id = ?;";
     
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) return NULL;
     
@@ -639,8 +616,8 @@ sqlite3_stmt* db_results_get_all(int project_id) {
     const char *sql = 
         "SELECT h.snippet, d.name, GROUP_CONCAT(t.path || '|||' || COALESCE(t.color, '#77767b'), '@@@') as tags, h.id, h.memo FROM highlights h "
         "JOIN documents d ON h.document_id = d.id "
-        "JOIN highlight_tags ht ON h.id = ht.highlight_id "
-        "JOIN tags t ON ht.tag_id = t.id "
+        "LEFT JOIN highlight_tags ht ON h.id = ht.highlight_id "
+        "LEFT JOIN tags t ON ht.tag_id = t.id AND t.project_id = d.project_id "
         "WHERE d.project_id = ? "
         "GROUP BY h.id "
         "ORDER BY d.name ASC;";
@@ -821,10 +798,13 @@ sqlite3_stmt* db_highlight_colors_for_document(int document_id) {
 sqlite3_stmt* db_get_theme_unique_frequencies(int project_id) {
     sqlite3_stmt *stmt;
     const char *sql = 
-        "SELECT substr(t.path, 1, instr(t.path, '/') - 1) as tema, COUNT(DISTINCT ht.highlight_id) as freq "
+        "SELECT CASE WHEN instr(t.path, '/') > 0 "
+        "THEN substr(t.path, 1, instr(t.path, '/') - 1) "
+        "ELSE t.path END AS tema, "
+        "COUNT(DISTINCT ht.highlight_id) AS freq "
         "FROM tags t "
         "JOIN highlight_tags ht ON t.id = ht.tag_id "
-        "WHERE t.project_id = ? AND instr(t.path, '/') > 0 "
+        "WHERE t.project_id = ? "
         "GROUP BY tema;";
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) return NULL;
     sqlite3_bind_int(stmt, 1, project_id);

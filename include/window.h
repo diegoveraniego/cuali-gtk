@@ -60,6 +60,7 @@ typedef struct {
     bool is_loading_document;
     GtkWidget *save_indicator;
     int cached_highlight_count;
+    int invalid_highlight_count;
     GHashTable *css_provider_cache;
     GPtrArray *cached_results;
     GtkWidget *stat_docs_row;

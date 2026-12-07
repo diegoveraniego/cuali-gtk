@@ -21,14 +21,18 @@ csv_escape (const char *s)
 bool
 export_highlights_csv (int project_id, const char *path)
 {
+    sqlite3_stmt *stmt = db_results_get_all (project_id);
+    if (!stmt) return false;
     FILE *f = fopen (path, "w");
-    if (!f) return false;
+    if (!f) {
+        sqlite3_finalize (stmt);
+        return false;
+    }
 
     fprintf (f, "snippet,document,tags,memo\n");
 
-    sqlite3_stmt *stmt = db_results_get_all (project_id);
-    if (stmt) {
-        while (sqlite3_step (stmt) == SQLITE_ROW) {
+    int step_result;
+    while ((step_result = sqlite3_step (stmt)) == SQLITE_ROW) {
             const char *snippet  = (const char *)sqlite3_column_text (stmt, 0);
             const char *doc_name = (const char *)sqlite3_column_text (stmt, 1);
             const char *tags_raw = (const char *)sqlite3_column_text (stmt, 2);
@@ -49,15 +53,8 @@ export_highlights_csv (int project_id, const char *path)
                 g_strfreev (entries);
             }
 
-            /* Strip HTML from snippet */
-            char *clean_snip = NULL;
-            if (snippet) {
-                GRegex *re = g_regex_new ("<[^>]+>", 0, 0, NULL);
-                clean_snip = g_regex_replace_literal (re, snippet, -1, 0, "", 0, NULL);
-                g_regex_unref (re);
-            }
-
-            char *e_snip = csv_escape (clean_snip ? clean_snip : "");
+            /* A saved quote is plain text. Angle brackets can be part of the evidence. */
+            char *e_snip = csv_escape (snippet);
             char *e_doc  = csv_escape (doc_name);
             char *e_tags = csv_escape (tags_clean->str);
             char *e_memo = csv_escape (memo);
@@ -65,43 +62,45 @@ export_highlights_csv (int project_id, const char *path)
             fprintf (f, "%s,%s,%s,%s\n", e_snip, e_doc, e_tags, e_memo);
 
             g_free (e_snip); g_free (e_doc); g_free (e_tags); g_free (e_memo);
-            g_free (clean_snip);
             g_string_free (tags_clean, TRUE);
-        }
-        sqlite3_finalize (stmt);
     }
+    sqlite3_finalize (stmt);
 
-    fclose (f);
-    return true;
+    bool closed = fclose (f) == 0;
+    return step_result == SQLITE_DONE && closed;
 }
 
 bool
 export_codebook_csv (int project_id, const char *path)
 {
+    sqlite3_stmt *stmt = db_tags_get_stats (project_id);
+    if (!stmt) return false;
     FILE *f = fopen (path, "w");
-    if (!f) return false;
+    if (!f) {
+        sqlite3_finalize (stmt);
+        return false;
+    }
 
     fprintf (f, "tag,description,color,highlight_count\n");
 
-    sqlite3_stmt *stmt = db_tags_get_stats (project_id);
-    if (stmt) {
-        while (sqlite3_step (stmt) == SQLITE_ROW) {
-            /* stats returns: id, path, color, count */
+    int step_result;
+    while ((step_result = sqlite3_step (stmt)) == SQLITE_ROW) {
+        /* stats returns: id, path, color, count, description */
             const char *tag_path = (const char *)sqlite3_column_text (stmt, 1);
             const char *color    = (const char *)sqlite3_column_text (stmt, 2);
             int count            = sqlite3_column_int (stmt, 3);
+            const char *description = (const char *)sqlite3_column_text (stmt, 4);
 
             char *e_path  = csv_escape (tag_path);
+            char *e_description = csv_escape (description);
             char *e_color = csv_escape (color);
-            fprintf (f, "%s,\"\",%s,%d\n", e_path, e_color, count);
-            /* description column empty — not stored in current schema */
-            g_free (e_path); g_free (e_color);
-        }
-        sqlite3_finalize (stmt);
+            fprintf (f, "%s,%s,%s,%d\n", e_path, e_description, e_color, count);
+            g_free (e_path); g_free (e_description); g_free (e_color);
     }
+    sqlite3_finalize (stmt);
 
-    fclose (f);
-    return true;
+    bool closed = fclose (f) == 0;
+    return step_result == SQLITE_DONE && closed;
 }
 
 
@@ -123,21 +122,14 @@ static void thematic_row_free (ThematicRow *row) {
 bool
 export_thematic_table_html (int project_id, const char *path)
 {
-    FILE *f = fopen (path, "w");
-    if (!f) return false;
-
-    fprintf(f, "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"></head><body>\n");
-    fprintf(f, "<table border=\"1\" style=\"border-collapse: collapse; width: 100%%; font-family: sans-serif;\">\n");
-    fprintf(f, "<thead><tr><th>Tema Principal</th><th>Códigos Emergentes</th><th>Frecuencia (Únicas)</th><th>Descripción Analítica</th></tr></thead>\n");
-    fprintf(f, "<tbody>\n");
-
     GHashTable *themes = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, (GDestroyNotify) thematic_row_free);
     GPtrArray *ordered_themes = g_ptr_array_new ();
 
     // First get the codes and descriptions
     sqlite3_stmt *stmt = db_tags_get_stats (project_id);
     if (stmt) {
-        while (sqlite3_step (stmt) == SQLITE_ROW) {
+        int step_result;
+        while ((step_result = sqlite3_step (stmt)) == SQLITE_ROW) {
             const char *path_str = (const char *)sqlite3_column_text (stmt, 1);
             const char *desc     = (const char *)sqlite3_column_text (stmt, 4);
 
@@ -183,12 +175,22 @@ export_thematic_table_html (int project_id, const char *path)
             g_strfreev(parts);
         }
         sqlite3_finalize (stmt);
+        if (step_result != SQLITE_DONE) {
+            g_ptr_array_free (ordered_themes, TRUE);
+            g_hash_table_destroy (themes);
+            return false;
+        }
+    } else {
+        g_ptr_array_free (ordered_themes, TRUE);
+        g_hash_table_destroy (themes);
+        return false;
     }
 
     // Now query the true unique frequency for each theme
     sqlite3_stmt *stmt_freq = db_get_theme_unique_frequencies(project_id);
     if (stmt_freq) {
-        while (sqlite3_step(stmt_freq) == SQLITE_ROW) {
+        int step_result;
+        while ((step_result = sqlite3_step(stmt_freq)) == SQLITE_ROW) {
             const char *tema = (const char *)sqlite3_column_text(stmt_freq, 0);
             int freq = sqlite3_column_int(stmt_freq, 1);
             if (tema) {
@@ -199,20 +201,38 @@ export_thematic_table_html (int project_id, const char *path)
             }
         }
         sqlite3_finalize(stmt_freq);
+        if (step_result != SQLITE_DONE) {
+            g_ptr_array_free (ordered_themes, TRUE);
+            g_hash_table_destroy (themes);
+            return false;
+        }
+    } else {
+        g_ptr_array_free (ordered_themes, TRUE);
+        g_hash_table_destroy (themes);
+        return false;
     }
 
+    GString *html = g_string_new ("<!DOCTYPE html><html lang=\"es\"><head><meta charset=\"UTF-8\"><title>Tabla temática — Cuali</title></head><body>\n"
+                                  "<table border=\"1\" style=\"border-collapse: collapse; width: 100%; font-family: sans-serif;\">\n"
+                                  "<thead><tr><th scope=\"col\">Tema principal</th><th scope=\"col\">Códigos emergentes</th><th scope=\"col\">Frecuencia de citas únicas</th><th scope=\"col\">Descripción analítica</th></tr></thead>\n"
+                                  "<tbody>\n");
     for (guint i = 0; i < ordered_themes->len; i++) {
         ThematicRow *row = g_ptr_array_index(ordered_themes, i);
-        fprintf(f, "<tr><td style=\"padding: 8px;\">%s</td><td style=\"padding: 8px;\">%s</td><td style=\"padding: 8px; text-align: center;\">%d</td><td style=\"padding: 8px;\">%s</td></tr>\n", 
-                row->theme_name ? row->theme_name : "", 
-                row->codes ? row->codes->str : "", 
-                row->frequency, 
-                row->description ? row->description : "");
+        char *theme = g_markup_escape_text (row->theme_name ? row->theme_name : "", -1);
+        char *codes = g_markup_escape_text (row->codes ? row->codes->str : "", -1);
+        char *description = g_markup_escape_text (row->description ? row->description : "", -1);
+        g_string_append_printf (html,
+                "<tr><td style=\"padding: 8px;\">%s</td><td style=\"padding: 8px;\">%s</td><td style=\"padding: 8px; text-align: center;\">%d</td><td style=\"padding: 8px;\">%s</td></tr>\n",
+                theme, codes, row->frequency, description);
+        g_free (theme);
+        g_free (codes);
+        g_free (description);
     }
-    fprintf(f, "</tbody></table></body></html>\n");
+    g_string_append (html, "</tbody></table></body></html>\n");
 
     g_ptr_array_free(ordered_themes, TRUE);
     g_hash_table_destroy(themes);
-    fclose (f);
-    return true;
+    gboolean saved = g_file_set_contents (path, html->str, html->len, NULL);
+    g_string_free (html, TRUE);
+    return saved;
 }

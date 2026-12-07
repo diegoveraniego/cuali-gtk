@@ -17,7 +17,7 @@
 
 ---
 
-Cuali is a native tool for qualitative data analysis, inspired by [Taguette](https://www.taguette.org/). Built with C and GTK4/Libadwaita, it is designed to offer a fast, lightweight, and seamlessly integrated experience on Linux and Wayland environments.
+Cuali is a desktop tool for qualitative data analysis, inspired by [Taguette](https://www.taguette.org/). It is built with C and GTK4/libadwaita and works with local SQLite projects on Linux.
 
 ## Snapshot
 
@@ -119,6 +119,24 @@ To use the CLI (useful for automation or custom scripting):
 - **Why C + GTK4?** For data analysis, performance is key. C provides a low memory footprint and rapid execution. GTK4 ensures maturity, reliability, and native integration with the GNOME ecosystem.
 - **Why SQLite?** An embedded, serverless database is the perfect fit for a privacy-respecting desktop application.
 - **Why Libadwaita?** It provides modern, accessible, and highly polished UI components that feel right at home on modern Linux desktops.
+
+### GNOME and Plasma integration
+
+Cuali detects Plasma/KDE through `XDG_CURRENT_DESKTOP` and requests system decorations with `GTK_CSD=0` before GTK starts. KWin can then draw its own title bar. Cuali keeps its navigation and research actions in the inner toolbar, while hiding duplicate window controls; the welcome screen omits its empty toolbar. GNOME retains libadwaita's integrated title bar. This keeps the existing window and adaptive dialogs. The final appearance depends on the window manager's support for system decorations on GTK windows and should be checked in a real Plasma session.
+
+Alacritty negotiates decorations directly with Wayland and draws a fallback when the compositor does not provide them. Cuali uses GTK's setting for a similar result because its window and dialogs depend on libadwaita.
+
+To try either mode, run `CUALI_DECORATIONS=system ./cuali-gtk` or `CUALI_DECORATIONS=client ./cuali-gtk`. An existing `GTK_CSD` setting takes precedence over automatic desktop detection; `CUALI_DECORATIONS` takes precedence over both. Icon names have bundled fallbacks so actions remain visible when the Plasma icon theme lacks them.
+
+### Quote integrity
+
+Highlight offsets are UTF-8 byte positions in rendered text. If a document is changed outside Cuali and a saved quote no longer matches its stored position, Cuali does not draw the highlight over different text; the status bar shows the number of misaligned highlights. The saved quote remains available in Results. Highlights whose code no longer exists appear there as **“Sin código asignado”** instead of disappearing.
+
+The **“Texto citado”** statistic sums UTF-8 bytes across saved quotes, including overlaps. It is not a unique coded-text coverage percentage.
+
+Code deletion and merging use transactions, so a SQLite error rolls back the entire operation. Run `make test` for database tests. Use a copy of your research database when experimenting.
+
+Quote and codebook exports preserve literal text and code descriptions. The thematic table is HTML and counts each quote once per theme, including when it has multiple subcodes in that theme. Codes without `/` count as themes of their own.
 
 ## Project Structure
 

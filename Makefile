@@ -1,4 +1,5 @@
 CC = gcc
+.DEFAULT_GOAL := all
 CFLAGS = $(shell pkg-config --cflags libadwaita-1 poppler-glib sqlite3) -I./include
 LIBS = $(shell pkg-config --libs libadwaita-1 poppler-glib sqlite3) -lm
 
@@ -9,9 +10,13 @@ ifeq ($(HAVE_XLSXWRITER),yes)
 endif
 
 # GUI target
-SRC = src/main.c src/database.c src/importer.c src/window.c src/resources.c src/exporter.c src/visualizations.c
+SRC = src/main.c src/database.c src/importer.c src/window.c src/resources.c src/exporter.c src/visualizations.c src/decorations.c
 OBJ = $(SRC:.c=.o)
 TARGET = cuali-gtk
+ICON_SOURCES = $(wildcard icons/symbolic/*.svg icons/hicolor/scalable/actions/*.svg icons/hicolor/scalable/apps/*.svg)
+
+src/resources.c: icons.gresource.xml $(ICON_SOURCES)
+	glib-compile-resources icons.gresource.xml --sourcedir=. --generate-source --target=$@
 
 # CLI target — only GLib + SQLite, no GTK/Adwaita/Poppler
 CLI_CFLAGS = $(shell pkg-config --cflags glib-2.0 sqlite3) -I./include
@@ -19,6 +24,9 @@ CLI_LIBS   = $(shell pkg-config --libs   glib-2.0 sqlite3)
 CLI_SRC    = src/cli.c src/database.c
 CLI_OBJ    = src/cli.o src/database_cli.o
 CLI_TARGET = cuali-cli
+TEST_TARGET = tests/test_database
+EXPORT_TEST_TARGET = tests/test_exporter
+DECORATIONS_TEST_TARGET = tests/test_decorations
 
 all: $(TARGET) $(CLI_TARGET)
 
@@ -39,8 +47,22 @@ src/database_cli.o: src/database.c
 $(CLI_TARGET): src/cli.o src/database_cli.o
 	$(CC) -o $@ $^ $(CLI_LIBS)
 
+$(TEST_TARGET): tests/test_database.c src/database.c include/database.h
+	$(CC) $(CLI_CFLAGS) -o $@ tests/test_database.c src/database.c $(CLI_LIBS)
+
+$(EXPORT_TEST_TARGET): tests/test_exporter.c src/database.c src/exporter.c include/database.h include/exporter.h
+	$(CC) $(CLI_CFLAGS) -o $@ tests/test_exporter.c src/database.c src/exporter.c $(CLI_LIBS)
+
+$(DECORATIONS_TEST_TARGET): tests/test_decorations.c src/decorations.c include/decorations.h
+	$(CC) $(CLI_CFLAGS) -o $@ tests/test_decorations.c src/decorations.c $(CLI_LIBS)
+
+test: $(TEST_TARGET) $(EXPORT_TEST_TARGET) $(DECORATIONS_TEST_TARGET)
+	./$(TEST_TARGET)
+	./$(EXPORT_TEST_TARGET)
+	./$(DECORATIONS_TEST_TARGET)
+
 clean:
-	rm -f $(OBJ) $(CLI_OBJ) $(TARGET) $(CLI_TARGET)
+	rm -f $(OBJ) $(CLI_OBJ) $(TARGET) $(CLI_TARGET) $(TEST_TARGET) $(EXPORT_TEST_TARGET) $(DECORATIONS_TEST_TARGET)
 
 PREFIX ?= /usr
 BINDIR ?= $(PREFIX)/bin
@@ -55,4 +77,4 @@ install: $(TARGET) $(CLI_TARGET)
 	install -d $(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps
 	install -m 644 assets/icon.svg $(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps/org.cuali.CualiGTK.svg
 
-.PHONY: all clean install
+.PHONY: all clean install test

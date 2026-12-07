@@ -2739,7 +2739,7 @@ GtkWidget* create_visualizations_view(CualiAppState *state) {
     // 1. Networks
     GtkWidget *wb_view = create_whiteboard_view(state);
     AdwViewStackPage *p1 = adw_view_stack_add_titled(ADW_VIEW_STACK(viz_stack), wb_view, "whiteboard", "Networks");
-    adw_view_stack_page_set_icon_name(p1, "com.github.maoschanz.drawing-symbolic");
+    adw_view_stack_page_set_icon_name(p1, "cuali-network-symbolic");
     
     // 2. Sankey (replaces Heatmap)
     GtkWidget *hm_view = create_heatmap_view(state);

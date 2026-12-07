@@ -1,4 +1,5 @@
 #include "window.h"
+#include "decorations.h"
 #include "importer.h"
 #include "database.h"
 #include "exporter.h"
@@ -17,7 +18,7 @@ const char *style_css =
   "textview { font-family: \"Inter\", sans-serif; font-size: 11pt; font-weight: 400; letter-spacing: 0.01em; }"
   "label { font-family: \"Inter\", sans-serif; }"
   "textview.vim-visual > text > selection { background-color: @theme_fg_color; color: @theme_bg_color; }"
-  "textview > text > selection { background-color: #3584e4; color: #ffffff; }"
+  "textview > text > selection { background-color: @accent_bg_color; color: @accent_fg_color; }"
   "textview.vim-normal > text { caret-color: transparent; }"
   "textview.vim-visual > text { caret-color: transparent; }"
   ".heading { font-family: \"Inter\", sans-serif; font-weight: 500; }"
@@ -25,33 +26,28 @@ const char *style_css =
   ".sidebar-list { margin: 6px; }"
   ".sidebar-title { font-weight: bold; opacity: 0.5; font-size: 0.8rem; margin-top: 18px; margin-bottom: 6px; margin-left: 12px; }"
   ".document-view { background-color: @window_bg_color; border-radius: 12px; }"
-  ".paper-sheet { background-color: transparent; border-radius: 0px; margin: 0px; transition: all 0.3s; }"
-  ".tag-badge { background-color: @accent_bg_color; color: white; border-radius: 6px; padding: 2px 10px; font-size: 0.85rem; font-weight: 600; }"
+  ".paper-sheet { background-color: transparent; border-radius: 0px; margin: 0px; }"
+  ".tag-badge { background-color: @accent_bg_color; color: @accent_fg_color; border-radius: 6px; padding: 2px 10px; font-size: 0.85rem; font-weight: 600; }"
   ".tag-count-badge { background-color: rgba(0,0,0,0.1); border-radius: 12px; padding: 1px 8px; font-size: 0.8rem; margin-right: 8px; }"
   ".results-list { background-color: @window_bg_color; }"
-  ".result-card { background-color: @view_bg_color; border-radius: 12px; padding: 20px; border: 1px solid rgba(0,0,0,0.05); margin-bottom: 12px; }"
+  ".result-card { background-color: @view_bg_color; border-radius: 12px; padding: 20px; border: 1px solid rgba(128,128,128,0.15); margin-bottom: 12px; }"
   ".result-snippet { font-style: italic; font-size: 1.1rem; line-height: 1.6; margin-bottom: 12px; }"
   ".result-meta { font-size: 0.85rem; opacity: 0.6; margin-top: 8px; }"
-  ".result-memo-box { background-color: rgba(229, 165, 10, 0.08); border-left: 3px solid #e5a50a; border-radius: 4px; padding: 10px 14px; margin-top: 8px; margin-bottom: 8px; }";
+  ".result-memo-box { background-color: rgba(229, 165, 10, 0.08); border: 1px solid rgba(229, 165, 10, 0.35); border-radius: 4px; padding: 10px 14px; margin-top: 8px; margin-bottom: 8px; }";
 
 static void
-set_button_resource_icon (GtkWidget *btn, const char *resource_path)
+set_control_label (GtkWidget *control, const char *label)
 {
-    GFile *file = g_file_new_for_uri (resource_path);
-    GIcon *gicon = g_file_icon_new (file);
-    g_object_unref (file);
-
-    GtkWidget *img = gtk_image_new_from_gicon (gicon);
-    g_object_unref (gicon);
-
-    gtk_button_set_child (GTK_BUTTON (btn), img);
+    gtk_widget_set_tooltip_text (control, label);
+    gtk_accessible_update_property (GTK_ACCESSIBLE (control),
+                                    GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
 }
 
 static GtkWidget *
-create_resource_icon_button (const char *resource_path)
+create_icon_button (const char *icon_name, const char *label)
 {
-    GtkWidget *btn = gtk_button_new ();
-    set_button_resource_icon (btn, resource_path);
+    GtkWidget *btn = gtk_button_new_from_icon_name (icon_name);
+    set_control_label (btn, label);
     return btn;
 }
 
@@ -196,6 +192,48 @@ static const char *TAG_COLORS[] = {
 };
 #define TAG_COLORS_COUNT 8
 
+static double
+linear_color_component (double value)
+{
+    return value <= 0.04045 ? value / 12.92 : pow ((value + 0.055) / 1.055, 2.4);
+}
+
+static char *
+badge_css_for_color (const char *color)
+{
+    GdkRGBA rgba;
+    if (!color || !gdk_rgba_parse (&rgba, color))
+        gdk_rgba_parse (&rgba, "#77767b");
+    double luminance = 0.2126 * linear_color_component (rgba.red) +
+                       0.7152 * linear_color_component (rgba.green) +
+                       0.0722 * linear_color_component (rgba.blue);
+    return g_strdup_printf ("label.tag-badge { background-color: #%02x%02x%02x; color: %s; border: none; }",
+                            (int)(rgba.red * 255 + 0.5),
+                            (int)(rgba.green * 255 + 0.5),
+                            (int)(rgba.blue * 255 + 0.5),
+                            luminance > 0.18 ? "#000000" : "#ffffff");
+}
+
+static void
+set_dot_color (GtkWidget *dot, const char *color)
+{
+    GdkRGBA rgba;
+    if (!color || !gdk_rgba_parse (&rgba, color))
+        gdk_rgba_parse (&rgba, "#77767b");
+
+    char *css = g_strdup_printf ("box { background-color: #%02x%02x%02x; border-radius: 999px; }",
+                                 (int)(rgba.red * 255 + 0.5),
+                                 (int)(rgba.green * 255 + 0.5),
+                                 (int)(rgba.blue * 255 + 0.5));
+    GtkCssProvider *provider = gtk_css_provider_new ();
+    gtk_css_provider_load_from_string (provider, css);
+    gtk_style_context_add_provider (gtk_widget_get_style_context (dot),
+                                    GTK_STYLE_PROVIDER (provider),
+                                    GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref (provider);
+    g_free (css);
+}
+
 static void load_document (CualiAppState *state, int document_id, const char *name, const char *contents);
 static void apply_highlight_tag (GtkTextBuffer *buffer, int hl_id, GtkTextIter *start, GtkTextIter *end, const char *color);
 
@@ -271,6 +309,7 @@ load_document (CualiAppState *state, int document_id, const char *name, const ch
 
   sqlite3_stmt *stmt = db_highlights_get_for_document (document_id);
   state->cached_highlight_count = 0;
+  state->invalid_highlight_count = 0;
   if (stmt) {
     while (sqlite3_step (stmt) == SQLITE_ROW) {
       state->cached_highlight_count++;
@@ -280,17 +319,29 @@ load_document (CualiAppState *state, int document_id, const char *name, const ch
       
       if (clean_text) {
           int len = (int)strlen (clean_text);
-          int p_start = start_off < 0 ? 0 : (start_off > len ? len : start_off);
-          int p_end   = end_off   < p_start ? p_start : (end_off > len ? len : end_off);
+          const char *snippet = (const char *)sqlite3_column_text (stmt, 3);
+          int snippet_len = sqlite3_column_bytes (stmt, 3);
+          /* Offsets are UTF-8 bytes in the rendered text.  If a document was
+           * edited outside Cuali, drawing the saved code at a different quote
+           * would misrepresent the researcher's analysis. */
+          if (start_off < 0 || end_off <= start_off || end_off > len ||
+              (snippet && (snippet_len != end_off - start_off ||
+                           memcmp (clean_text + start_off, snippet, snippet_len) != 0)) ||
+              !g_utf8_validate (clean_text + start_off, end_off - start_off, NULL)) {
+              state->invalid_highlight_count++;
+              continue;
+          }
           
-          int char_start = (int)g_utf8_pointer_to_offset (clean_text, clean_text + p_start);
-          int char_end   = (int)g_utf8_pointer_to_offset (clean_text, clean_text + p_end);
+          int char_start = (int)g_utf8_pointer_to_offset (clean_text, clean_text + start_off);
+          int char_end   = (int)g_utf8_pointer_to_offset (clean_text, clean_text + end_off);
           
           GtkTextIter start_iter, end_iter;
           gtk_text_buffer_get_iter_at_offset (buffer, &start_iter, char_start);
           gtk_text_buffer_get_iter_at_offset (buffer, &end_iter, char_end);
           const char *hl_color = g_hash_table_lookup (color_map, GINT_TO_POINTER (hl_id));
           apply_highlight_tag (buffer, hl_id, &start_iter, &end_iter, hl_color);
+      } else {
+          state->invalid_highlight_count++;
       }
     }
     sqlite3_finalize (stmt);
@@ -553,14 +604,7 @@ populate_tag_dialog_list (CualiAppState *state, int highlight_id, GtkWidget *flo
             GtkWidget *dot = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
             gtk_widget_set_size_request (dot, 10, 10);
             gtk_widget_set_valign (dot, GTK_ALIGN_CENTER);
-            char *dot_css = g_strdup_printf ("box { background-color: %s; border-radius: 5px; }", color);
-            GtkCssProvider *provider = gtk_css_provider_new ();
-            gtk_css_provider_load_from_string (provider, dot_css);
-            gtk_style_context_add_provider (gtk_widget_get_style_context (dot),
-                                            GTK_STYLE_PROVIDER (provider),
-                                            GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-            g_object_unref (provider);
-            g_free (dot_css);
+            set_dot_color (dot, color);
             gtk_box_append (GTK_BOX (check_hbox), dot);
             
             GtkWidget *lbl = gtk_label_new (path);
@@ -672,7 +716,7 @@ show_tag_edit_dialog (CualiAppState *state, int tag_id)
     db_tag_get_info (tag_id, &cur_path, &cur_desc, &cur_color);
 
     GtkWidget *dialog = GTK_WIDGET (adw_dialog_new ());
-    adw_dialog_set_title (ADW_DIALOG (dialog), "Edit tag");
+    adw_dialog_set_title (ADW_DIALOG (dialog), "Editar código");
     adw_dialog_set_content_width (ADW_DIALOG (dialog), 420);
 
     GtkWidget *toolbar_view = adw_toolbar_view_new ();
@@ -689,12 +733,12 @@ show_tag_edit_dialog (CualiAppState *state, int tag_id)
     adw_preferences_group_set_title (ADW_PREFERENCES_GROUP (group), "");
 
     GtkWidget *name_row = adw_entry_row_new ();
-    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (name_row), "Name");
+    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (name_row), "Nombre");
     if (cur_path) gtk_editable_set_text (GTK_EDITABLE (name_row), cur_path);
     adw_preferences_group_add (ADW_PREFERENCES_GROUP (group), name_row);
 
     GtkWidget *desc_row = adw_entry_row_new ();
-    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (desc_row), "Description");
+    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (desc_row), "Descripción");
     if (cur_desc) gtk_editable_set_text (GTK_EDITABLE (desc_row), cur_desc);
     adw_preferences_group_add (ADW_PREFERENCES_GROUP (group), desc_row);
 
@@ -720,16 +764,16 @@ show_tag_edit_dialog (CualiAppState *state, int tag_id)
     GtkWidget *action_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_widget_set_halign(action_box, GTK_ALIGN_END);
 
-    GtkWidget *delete_btn = gtk_button_new_with_label ("Delete");
+    GtkWidget *delete_btn = gtk_button_new_with_label ("Borrar");
     gtk_widget_add_css_class (delete_btn, "destructive-action");
     gtk_widget_add_css_class (delete_btn, "pill");
-    gtk_widget_set_tooltip_text (delete_btn, "Delete this tag");
+    gtk_widget_set_tooltip_text (delete_btn, "Borrar este código");
     gtk_box_append (GTK_BOX (action_box), delete_btn);
 
-    GtkWidget *save_btn = gtk_button_new_with_label ("Save");
+    GtkWidget *save_btn = gtk_button_new_with_label ("Guardar");
     gtk_widget_add_css_class (save_btn, "suggested-action");
     gtk_widget_add_css_class (save_btn, "pill");
-    gtk_widget_set_tooltip_text (save_btn, "Save tag information");
+    gtk_widget_set_tooltip_text (save_btn, "Guardar los cambios del código");
     gtk_box_append (GTK_BOX (action_box), save_btn);
 
     gtk_box_append (GTK_BOX (content_box), action_box);
@@ -878,9 +922,9 @@ show_tag_dialog (CualiAppState *state, int highlight_id)
 
     /* Delete Button */
     gtk_box_append(GTK_BOX(content_box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
-    GtkWidget *del_btn = gtk_button_new_with_label("Delete highlight");
+    GtkWidget *del_btn = gtk_button_new_with_label("Borrar cita");
     gtk_widget_add_css_class(del_btn, "destructive-action");
-    gtk_widget_set_tooltip_text(del_btn, "Remove this highlight and its metadata");
+    gtk_widget_set_tooltip_text(del_btn, "Borrar esta cita, sus códigos y su memo");
     gtk_box_append(GTK_BOX(content_box), del_btn);
     g_signal_connect(del_btn, "clicked", G_CALLBACK(on_unified_delete_clicked), dialog);
 
@@ -1114,9 +1158,9 @@ static void build_highlight_dialog(CualiAppState *state)
     GtkWidget *sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
     gtk_box_append(GTK_BOX(box), sep);
     
-    state->popover_delete_btn = gtk_button_new_with_label("Delete highlight");
+    state->popover_delete_btn = gtk_button_new_with_label("Borrar cita");
     gtk_widget_add_css_class(state->popover_delete_btn, "destructive-action");
-    gtk_widget_set_tooltip_text(state->popover_delete_btn, "Remove this highlight");
+    gtk_widget_set_tooltip_text(state->popover_delete_btn, "Borrar esta cita");
     gtk_widget_set_margin_start(state->popover_delete_btn, 8);
     gtk_widget_set_margin_end(state->popover_delete_btn, 8);
     gtk_widget_set_margin_top(state->popover_delete_btn, 8);
@@ -1201,14 +1245,7 @@ show_highlight_selector_dialog (CualiAppState *state, GSList *hl_ids, int x, int
         
         GtkWidget *dot = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
         gtk_widget_set_size_request (dot, 12, 12);
-        char *css = g_strdup_printf ("box { background-color: %s; border-radius: 6px; }", tag_color);
-        GtkCssProvider *provider = gtk_css_provider_new ();
-        gtk_css_provider_load_from_string (provider, css);
-        gtk_style_context_add_provider (gtk_widget_get_style_context (dot),
-                                        GTK_STYLE_PROVIDER (provider),
-                                        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-        g_object_unref (provider);
-        g_free (css);
+        set_dot_color (dot, tag_color);
         gtk_widget_set_valign (dot, GTK_ALIGN_CENTER);
         gtk_box_append (GTK_BOX (hbox), dot);
         
@@ -1232,7 +1269,7 @@ show_highlight_selector_dialog (CualiAppState *state, GSList *hl_ids, int x, int
 static void
 build_highlight_selector_dialog (CualiAppState *state)
 {
-    adw_dialog_set_title (ADW_DIALOG (state->highlight_selector), "Select Highlight");
+    adw_dialog_set_title (ADW_DIALOG (state->highlight_selector), "Seleccionar cita");
     adw_dialog_set_content_width (ADW_DIALOG (state->highlight_selector), 300);
 
     GtkWidget *toolbar_view = adw_toolbar_view_new();
@@ -1396,21 +1433,27 @@ apply_highlight_tag (GtkTextBuffer *buffer, int hl_id, GtkTextIter *start, GtkTe
     g_free (hex_color);
 }
 
-static void
+static bool
 save_document (CualiAppState *state)
 {
-    if (state->current_document_id <= 0 || !state->is_editing) return;
+    if (state->current_document_id <= 0) return false;
     
     GtkTextBuffer *buffer = gtk_text_view_get_buffer (GTK_TEXT_VIEW (state->text_view));
     GtkTextIter start, end;
     gtk_text_buffer_get_bounds (buffer, &start, &end);
     char *text = gtk_text_buffer_get_text (buffer, &start, &end, FALSE);
     
-    db_document_update_contents (state->current_document_id, text);
+    bool saved = db_document_update_contents (state->current_document_id, text);
     g_free (text);
+    if (!saved) {
+        adw_toast_overlay_add_toast (ADW_TOAST_OVERLAY (state->toast_overlay),
+                                    adw_toast_new ("No se pudo guardar el documento. Los cambios siguen abiertos."));
+        return false;
+    }
     
     state->has_unsaved_changes = false;
     update_save_indicator (state, FALSE);
+    return true;
 }
 
 static void
@@ -1593,9 +1636,13 @@ static void on_insert_text(GtkTextBuffer *buffer, GtkTextIter *location, gchar *
     if (!state->is_editing || state->current_document_id <= 0) return;
 
     int edit_pos_bytes = get_byte_offset(buffer, location);
-    int delta_bytes = strlen(text);
+    int delta_bytes = len >= 0 ? len : (int)strlen (text);
 
-    db_highlights_shift_offsets(state->current_document_id, edit_pos_bytes, delta_bytes);
+    if (!db_highlights_shift_offsets(state->current_document_id, edit_pos_bytes, delta_bytes)) {
+        g_signal_stop_emission_by_name (buffer, "insert-text");
+        adw_toast_overlay_add_toast (ADW_TOAST_OVERLAY (state->toast_overlay),
+                                    adw_toast_new ("No se pudieron ajustar las citas. El texto no se insertó."));
+    }
 }
 
 static void on_delete_range(GtkTextBuffer *buffer, GtkTextIter *start, GtkTextIter *end, gpointer user_data) {
@@ -1606,7 +1653,11 @@ static void on_delete_range(GtkTextBuffer *buffer, GtkTextIter *start, GtkTextIt
     int end_bytes = get_byte_offset(buffer, end);
     int delta_bytes = -(end_bytes - start_bytes);
     
-    db_highlights_shift_offsets(state->current_document_id, start_bytes, delta_bytes);
+    if (!db_highlights_shift_offsets(state->current_document_id, start_bytes, delta_bytes)) {
+        g_signal_stop_emission_by_name (buffer, "delete-range");
+        adw_toast_overlay_add_toast (ADW_TOAST_OVERLAY (state->toast_overlay),
+                                    adw_toast_new ("No se pudieron ajustar las citas. El texto no se borró."));
+    }
 }
 
 static gboolean
@@ -1789,9 +1840,22 @@ update_status_bar (CualiAppState *state)
 
     int hl_count = state->cached_highlight_count;
 
-    char *markup = g_strdup_printf ("<span size='small'>%d words · %d characters · %d highlights · %d%%</span>",
-                                    word_count, char_count, hl_count, (int)(state->zoom_level * 100.0));
+    char *warning = state->invalid_highlight_count
+        ? g_strdup_printf (" · %d por revisar", state->invalid_highlight_count)
+        : g_strdup ("");
+    char *markup = g_strdup_printf ("<span size='small'>%d palabras · %d caracteres · %d citas%s · %d%%</span>",
+                                    word_count, char_count, hl_count, warning,
+                                    (int)(state->zoom_level * 100.0));
     gtk_label_set_markup (GTK_LABEL (state->status_label), markup);
+    g_free (warning);
+    if (state->invalid_highlight_count) {
+        char *tip = g_strdup_printf ("%d citas guardadas ya no coinciden con el documento. Revisa el texto y las citas antes de ajustar sus posiciones.",
+                                     state->invalid_highlight_count);
+        gtk_widget_set_tooltip_text (state->status_label, tip);
+        g_free (tip);
+    } else {
+        gtk_widget_set_tooltip_text (state->status_label, NULL);
+    }
     g_free (markup);
     g_free (text);
 }
@@ -1800,16 +1864,16 @@ static void
 update_save_indicator (CualiAppState *state, gboolean dirty)
 {
     if (!state->save_indicator) return;
-    if (state->current_document_id <= 0) {
+    if (state->current_document_id <= 0 || !state->is_editing) {
         gtk_widget_set_visible (state->save_indicator, FALSE);
         return;
     }
     
     gtk_widget_set_visible (state->save_indicator, TRUE);
     if (dirty) {
-        gtk_label_set_markup (GTK_LABEL (state->save_indicator), "<span size='small' color='orange'>● Unsaved</span>");
+        gtk_label_set_text (GTK_LABEL (state->save_indicator), "Cambios sin guardar");
     } else {
-        gtk_label_set_markup (GTK_LABEL (state->save_indicator), "<span size='small' color='green'>✓ Saved</span>");
+        gtk_label_set_text (GTK_LABEL (state->save_indicator), "Guardado");
     }
 }
 
@@ -1871,14 +1935,14 @@ refresh_stats (CualiAppState *state)
     s = db_tags_get_all (state->current_project_id);
     if (s) { while (sqlite3_step(s) == SQLITE_ROW) n_tags++; sqlite3_finalize(s); }
 
-    /* Highlight count + total chars highlighted */
-    int n_hl = 0; long hl_chars = 0;
+    /* Saved quote lengths are additive; overlaps must not be called coverage. */
+    int n_hl = 0; long quote_bytes = 0;
     s = db_results_get_all (state->current_project_id);
     if (s) {
         while (sqlite3_step(s) == SQLITE_ROW) {
             n_hl++;
             const char *snip = (const char *)sqlite3_column_text(s, 0);
-            if (snip) hl_chars += (long)strlen(snip);
+            if (snip) quote_bytes += (long)strlen(snip);
         }
         sqlite3_finalize(s);
     }
@@ -1890,7 +1954,7 @@ refresh_stats (CualiAppState *state)
     adw_action_row_set_subtitle(ADW_ACTION_ROW(state->stat_tags_row), buf);
     snprintf(buf, sizeof(buf), "%d", n_hl);
     adw_action_row_set_subtitle(ADW_ACTION_ROW(state->stat_highlights_row), buf);
-    snprintf(buf, sizeof(buf), "%ld chars coded", hl_chars);
+    snprintf(buf, sizeof(buf), "%ld bytes UTF-8 (incluye solapamientos)", quote_bytes);
     adw_action_row_set_subtitle(ADW_ACTION_ROW(state->stat_coverage_row), buf);
 }
 
@@ -1899,8 +1963,8 @@ on_alert_response (AdwAlertDialog *self, const char *response, gpointer user_dat
 {
     CualiAppState *state = (CualiAppState *)user_data;
     if (strcmp (response, "save") == 0) {
-        save_document (state);
-        gtk_window_destroy (GTK_WINDOW (state->window));
+        if (save_document (state))
+            gtk_window_destroy (GTK_WINDOW (state->window));
     } else if (strcmp (response, "discard") == 0) {
         state->has_unsaved_changes = false;
         gtk_window_destroy (GTK_WINDOW (state->window));
@@ -1933,12 +1997,12 @@ on_window_close_request (GtkWindow *window, gpointer user_data)
 {
     CualiAppState *state = (CualiAppState *)user_data;
     if (state->is_editing && state->has_unsaved_changes) {
-        AdwDialog *dialog = adw_alert_dialog_new ("Save changes?", 
-                                                 "There are unsaved changes in the current document.");
+        AdwDialog *dialog = adw_alert_dialog_new ("¿Guardar cambios?",
+                                                 "Hay cambios sin guardar en este documento.");
         adw_alert_dialog_add_responses (ADW_ALERT_DIALOG (dialog),
-                                       "cancel", "Cancel",
-                                       "discard", "Discard",
-                                       "save", "Save",
+                                       "cancel", "Cancelar",
+                                       "discard", "Descartar",
+                                       "save", "Guardar",
                                        NULL);
         adw_alert_dialog_set_response_appearance (ADW_ALERT_DIALOG (dialog), "discard", ADW_RESPONSE_DESTRUCTIVE);
         adw_alert_dialog_set_response_appearance (ADW_ALERT_DIALOG (dialog), "save", ADW_RESPONSE_SUGGESTED);
@@ -1952,10 +2016,24 @@ on_window_close_request (GtkWindow *window, gpointer user_data)
     return FALSE;
 }
 
+static bool
+prepare_project_switch (CualiAppState *state)
+{
+    if (state->is_editing && state->has_unsaved_changes && !save_document (state))
+        return false;
+    auto_save_stop (state);
+    state->is_editing = false;
+    state->has_unsaved_changes = false;
+    gtk_text_view_set_editable (GTK_TEXT_VIEW (state->text_view), FALSE);
+    gtk_button_set_icon_name (GTK_BUTTON (state->edit_toggle), "document-edit-symbolic");
+    return true;
+}
+
 static void
 on_back_to_welcome_clicked (GtkButton *btn, gpointer user_data)
 {
     CualiAppState *state = (CualiAppState *)user_data;
+    if (!prepare_project_switch (state)) return;
     db_close ();
     state->current_project_id = -1;
     state->current_document_id = -1;
@@ -1981,7 +2059,7 @@ on_about_clicked (GtkButton *button, gpointer user_data)
                           "application-icon", "org.cuali.CualiGTK",
                           "version", "1.0",
                           "copyright", "© 2026 Diego",
-                          "license-type", GTK_LICENSE_LGPL_2_1,
+                          "license-type", GTK_LICENSE_BSD_3,
                           "developer-name", "Diego",
                           "developers", developers,
                           "website", "https://github.com/diegoveraniego/cuali-gtk",
@@ -2072,19 +2150,26 @@ on_edit_toggle_clicked (GtkButton *button, gpointer user_data)
   if (state->is_editing) {
     gtk_text_view_set_editable (GTK_TEXT_VIEW (state->text_view), TRUE);
     gtk_button_set_icon_name (GTK_BUTTON (state->edit_toggle), "document-save-symbolic");
+    set_control_label (state->edit_toggle, "Guardar y salir del modo edición (Ctrl+E)");
     GtkTextIter start, end;
     gtk_text_buffer_get_bounds (buffer, &start, &end);
     gtk_text_buffer_remove_tag_by_name (buffer, "highlight", &start, &end);
     update_save_indicator (state, FALSE);
     auto_save_start (state);
     adw_toast_overlay_add_toast (ADW_TOAST_OVERLAY (state->toast_overlay),
-                                 adw_toast_new ("Editing mode — auto-saving every 30s"));
+                                 adw_toast_new ("Modo edición: guardado automático cada 30 segundos"));
   } else {
     auto_save_stop (state);
-    save_document (state);
+    if (!save_document (state)) {
+        state->is_editing = true;
+        auto_save_start (state);
+        return;
+    }
     
     gtk_text_view_set_editable (GTK_TEXT_VIEW (state->text_view), FALSE);
     gtk_button_set_icon_name (GTK_BUTTON (state->edit_toggle), "document-edit-symbolic");
+    set_control_label (state->edit_toggle, "Editar documento (Ctrl+E)");
+    update_save_indicator (state, FALSE);
     
     /* Load to refresh highlights */
     GtkTextIter start, end;
@@ -2165,14 +2250,7 @@ create_colored_dot (const char *color, int size)
 {
     GtkWidget *dot = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_set_size_request (dot, size, size);
-    char *css = g_strdup_printf ("box { background-color: %s; border-radius: %dpx; min-width: %dpx; min-height: %dpx; }",
-                                 color && *color ? color : "#77767b", size/2, size, size);
-    GtkCssProvider *p = gtk_css_provider_new ();
-    gtk_css_provider_load_from_string (p, css);
-    gtk_style_context_add_provider (gtk_widget_get_style_context (dot),
-                                    GTK_STYLE_PROVIDER (p),
-                                    GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-    g_free (css);
+    set_dot_color (dot, color);
     gtk_widget_set_valign (dot, GTK_ALIGN_CENTER);
     return dot;
 }
@@ -2235,7 +2313,7 @@ flatten_tag_tree (TagNode *n, int depth, GtkListBox *list, CualiAppState *state)
             GtkWidget *eb = gtk_button_new_from_icon_name ("document-edit-symbolic");
             gtk_widget_add_css_class (eb, "flat");
             gtk_widget_set_valign (eb, GTK_ALIGN_CENTER);
-            gtk_widget_set_tooltip_text (eb, "Edit tag");
+            set_control_label (eb, "Editar código");
             gpointer *args = g_new (gpointer, 2);
             args[0] = state; args[1] = GINT_TO_POINTER (n->tag_id);
             g_signal_connect_data (eb, "clicked", G_CALLBACK (on_tag_edit_btn_clicked),
@@ -2284,13 +2362,15 @@ static void tag_tree_cell_data_func(GtkTreeViewColumn *col, GtkCellRenderer *ren
         hex_color = g_strdup("#77767b");
     }
     
+    char *escaped_name = g_markup_escape_text (name ? name : "", -1);
     char *markup;
     if (count > 0) {
-        markup = g_strdup_printf("<span foreground=\"%s\">●</span> %s <span foreground=\"#888888\" size=\"smaller\">(%d)</span>", hex_color, name ? name : "", count);
+        markup = g_strdup_printf("<span foreground=\"%s\">●</span> %s <span foreground=\"#888888\" size=\"smaller\">(%d)</span>", hex_color, escaped_name, count);
     } else {
-        markup = g_strdup_printf("<span foreground=\"%s\">●</span> %s", hex_color, name ? name : "");
+        markup = g_strdup_printf("<span foreground=\"%s\">●</span> %s", hex_color, escaped_name);
     }
     g_free(hex_color);
+    g_free(escaped_name);
     
     g_object_set(renderer, "markup", markup, NULL);
     
@@ -2666,9 +2746,11 @@ show_context_shifter_dialog (CualiAppState *state, int highlight_id)
     gtk_window_set_child (GTK_WINDOW (cstate->dialog), main_box);
     
     GtkWidget *title_label = gtk_label_new (NULL);
-    char *title_markup = g_strdup_printf ("<span weight=\"bold\" size=\"large\">Ajustar contexto para: %s</span>", doc_name);
+    char *escaped_doc_name = g_markup_escape_text (doc_name ? doc_name : "", -1);
+    char *title_markup = g_strdup_printf ("<span weight=\"bold\" size=\"large\">Ajustar contexto para: %s</span>", escaped_doc_name);
     gtk_label_set_markup (GTK_LABEL (title_label), title_markup);
     g_free (title_markup);
+    g_free (escaped_doc_name);
     gtk_widget_set_halign (title_label, GTK_ALIGN_START);
     gtk_box_append (GTK_BOX (main_box), title_label);
     
@@ -3070,9 +3152,9 @@ refresh_revision_list (CualiAppState *state)
         gtk_box_append (GTK_BOX (card), doc_lbl);
 
         GtkWidget *snip_lbl = gtk_label_new (NULL);
-        char *clean_snippet = strip_html (snippet);
-        gtk_label_set_markup (GTK_LABEL (snip_lbl), g_strdup_printf ("“%s”", clean_snippet));
-        g_free (clean_snippet);
+        char *quoted_snippet = g_strdup_printf ("“%s”", snippet ? snippet : "");
+        gtk_label_set_text (GTK_LABEL (snip_lbl), quoted_snippet);
+        g_free (quoted_snippet);
         gtk_label_set_wrap (GTK_LABEL (snip_lbl), TRUE);
         gtk_label_set_max_width_chars (GTK_LABEL (snip_lbl), 30);
         gtk_label_set_ellipsize (GTK_LABEL (snip_lbl), PANGO_ELLIPSIZE_END);
@@ -3338,7 +3420,7 @@ on_revision_doc_filter_selected (GtkListBox *box, GtkListBoxRow *row, gpointer u
     state->revision_current_filter_doc_id = doc_id;
     
     if (state->revision_doc_filter_btn) {
-        gtk_menu_button_set_label (GTK_MENU_BUTTON (state->revision_doc_filter_btn), doc_name ? doc_name : "All documents");
+        gtk_menu_button_set_label (GTK_MENU_BUTTON (state->revision_doc_filter_btn), doc_name ? doc_name : "Todos los documentos");
     }
 
     if (state->revision_list) {
@@ -3362,7 +3444,7 @@ refresh_revision_doc_filter_list (CualiAppState *state)
     }
 
     GtkWidget *all_row = gtk_list_box_row_new ();
-    GtkWidget *all_lbl = gtk_label_new ("All documents");
+    GtkWidget *all_lbl = gtk_label_new ("Todos los documentos");
     gtk_widget_set_margin_start (all_lbl, 12);
     gtk_widget_set_margin_end (all_lbl, 12);
     gtk_widget_set_margin_top (all_lbl, 8);
@@ -3411,7 +3493,7 @@ revision_sidebar_filter_func (GtkListBoxRow *row, gpointer user_data)
     
     if (state->revision_current_filter_doc_id != -1) {
         const char *filter_doc_name = gtk_menu_button_get_label (GTK_MENU_BUTTON (state->revision_doc_filter_btn));
-        if (g_strcmp0 (filter_doc_name, "All documents") != 0 && g_strcmp0 (doc_name, filter_doc_name) != 0) {
+        if (g_strcmp0 (filter_doc_name, "Todos los documentos") != 0 && g_strcmp0 (doc_name, filter_doc_name) != 0) {
             return FALSE;
         }
     }
@@ -3626,7 +3708,7 @@ refresh_results (CualiAppState *state)
       gtk_list_box_row_set_activatable (GTK_LIST_BOX_ROW (empty_row), FALSE);
       gtk_list_box_row_set_selectable (GTK_LIST_BOX_ROW (empty_row), FALSE);
       GtkWidget *status_page = adw_status_page_new ();
-      adw_status_page_set_title (ADW_STATUS_PAGE (status_page), "No coded segments");
+      adw_status_page_set_title (ADW_STATUS_PAGE (status_page), "Aún no hay citas");
       adw_status_page_set_icon_name (ADW_STATUS_PAGE (status_page), "tag-symbolic");
       gtk_list_box_row_set_child (GTK_LIST_BOX_ROW (empty_row), status_page);
       gtk_list_box_append (GTK_LIST_BOX (state->results_list), empty_row);
@@ -3706,10 +3788,9 @@ refresh_results (CualiAppState *state)
           gtk_widget_add_css_class (card, "result-card");
           
           GtkWidget *snip_label = gtk_label_new (NULL);
-          char *clean_snippet = strip_html (snippet);
-          char *snip_markup = g_strdup_printf ("“%s”", clean_snippet);
-          gtk_label_set_markup (GTK_LABEL (snip_label), snip_markup);
-          g_free (snip_markup);
+          char *quoted_snippet = g_strdup_printf ("“%s”", snippet ? snippet : "");
+          gtk_label_set_text (GTK_LABEL (snip_label), quoted_snippet);
+          g_free (quoted_snippet);
           gtk_label_set_wrap (GTK_LABEL (snip_label), TRUE);
           gtk_widget_set_halign (snip_label, GTK_ALIGN_START);
           gtk_widget_add_css_class (snip_label, "result-snippet");
@@ -3725,9 +3806,8 @@ refresh_results (CualiAppState *state)
               gtk_box_append (GTK_BOX (memo_box), memo_icon);
               
               GtkWidget *memo_label = gtk_label_new (NULL);
-              char *markup = g_strdup_printf ("<span style=\"italic\" size=\"small\">%s</span>", memo);
-              gtk_label_set_markup (GTK_LABEL (memo_label), markup);
-              g_free (markup);
+              gtk_label_set_text (GTK_LABEL (memo_label), memo);
+              gtk_widget_add_css_class (memo_label, "caption");
               gtk_label_set_wrap (GTK_LABEL (memo_label), TRUE);
               gtk_widget_set_halign (memo_label, GTK_ALIGN_START);
               gtk_widget_set_hexpand (memo_label, TRUE);
@@ -3757,7 +3837,7 @@ refresh_results (CualiAppState *state)
                     
                     GtkCssProvider *p = g_hash_table_lookup (state->css_provider_cache, parts[1]);
                     if (!p) {
-                        char *css = g_strdup_printf("label { background-color: %s; color: white; border: none; }", parts[1]);
+                        char *css = badge_css_for_color (parts[1]);
                         p = gtk_css_provider_new();
                         gtk_css_provider_load_from_string(p, css);
                         g_free(css);
@@ -3774,18 +3854,23 @@ refresh_results (CualiAppState *state)
             g_strfreev (tags);
           }
           gtk_box_append (GTK_BOX (card), tags_flow);
+          if (!tags_str || !*tags_str) {
+              GtkWidget *uncoded = gtk_label_new ("Sin código asignado");
+              gtk_widget_add_css_class (uncoded, "dim-label");
+              gtk_widget_set_halign (uncoded, GTK_ALIGN_START);
+              gtk_box_append (GTK_BOX (card), uncoded);
+          }
           
           char *copy_text = NULL;
           const char *tags_to_print = (tags_list->len > 0) ? tags_list->str : "Ninguno";
           
           if (memo && strlen(memo) > 0) {
-              copy_text = g_strdup_printf("\"%s\"\n\n%s\n\nCódigos: %s\n\nMemo: %s", clean_snippet, doc_name, tags_to_print, memo);
+              copy_text = g_strdup_printf("\"%s\"\n\n%s\n\nCódigos: %s\n\nMemo: %s", snippet ? snippet : "", doc_name, tags_to_print, memo);
           } else {
-              copy_text = g_strdup_printf("\"%s\"\n\n%s\n\nCódigos: %s", clean_snippet, doc_name, tags_to_print);
+              copy_text = g_strdup_printf("\"%s\"\n\n%s\n\nCódigos: %s", snippet ? snippet : "", doc_name, tags_to_print);
           }
           
           g_string_free(tags_list, TRUE);
-          g_free(clean_snippet);
      
           /* Footer Row containing Document label */
           GtkWidget *footer_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
@@ -3907,9 +3992,9 @@ on_delete_doc_clicked (GtkButton *button, gpointer user_data)
   args[1] = GINT_TO_POINTER (id);
 
   AdwAlertDialog *dlg = ADW_ALERT_DIALOG (adw_alert_dialog_new (
-      "Delete document?",
-      "All highlights and coded segments in this document will be permanently deleted."));
-  adw_alert_dialog_add_responses (dlg, "cancel", "Cancel", "delete", "Delete", NULL);
+      "¿Borrar documento?",
+      "Se borrarán definitivamente el documento, sus citas, las asignaciones de códigos y los memos de esas citas."));
+  adw_alert_dialog_add_responses (dlg, "cancel", "Cancelar", "delete", "Borrar", NULL);
   adw_alert_dialog_set_response_appearance (dlg, "delete", ADW_RESPONSE_DESTRUCTIVE);
   adw_alert_dialog_set_default_response (dlg, "cancel");
   g_signal_connect (dlg, "response", G_CALLBACK (on_delete_doc_response), args);
@@ -3921,7 +4006,7 @@ on_export_csv_save_response (GObject *source, GAsyncResult *res, gpointer user_d
 {
     gpointer *args = (gpointer *)user_data;
     CualiAppState *state = (CualiAppState *)args[0];
-    gboolean codebook    = (gboolean)GPOINTER_TO_INT (args[1]);
+    int export_type = GPOINTER_TO_INT (args[1]);
     g_free (args);
 
     GFile *file = gtk_file_dialog_save_finish (GTK_FILE_DIALOG (source), res, NULL);
@@ -3931,12 +4016,21 @@ on_export_csv_save_response (GObject *source, GAsyncResult *res, gpointer user_d
     g_object_unref (file);
     if (!path) return;
 
-    bool ok = codebook
-        ? export_codebook_csv   (state->current_project_id, path)
-        : export_highlights_csv (state->current_project_id, path);
+    bool ok;
+    switch (export_type) {
+    case 1:
+        ok = export_codebook_csv (state->current_project_id, path);
+        break;
+    case 2:
+        ok = export_thematic_table_html (state->current_project_id, path);
+        break;
+    default:
+        ok = export_highlights_csv (state->current_project_id, path);
+        break;
+    }
 
     adw_toast_overlay_add_toast (ADW_TOAST_OVERLAY (state->toast_overlay),
-        adw_toast_new (ok ? "Export complete." : "Export failed."));
+        adw_toast_new (ok ? "Exportación completada" : "No se pudo exportar el archivo"));
     g_free (path);
 }
 
@@ -3950,13 +4044,13 @@ do_export_csv (CualiAppState *state, int export_type)
 
     GtkFileDialog *dlg = gtk_file_dialog_new ();
     if (export_type == 1) {
-        gtk_file_dialog_set_title (dlg, "Export codebook");
+        gtk_file_dialog_set_title (dlg, "Exportar libro de códigos");
         gtk_file_dialog_set_initial_name (dlg, "codebook.csv");
     } else if (export_type == 2) {
-        gtk_file_dialog_set_title (dlg, "Export thematic table");
+        gtk_file_dialog_set_title (dlg, "Exportar tabla temática");
         gtk_file_dialog_set_initial_name (dlg, "thematic_table.html");
     } else {
-        gtk_file_dialog_set_title (dlg, "Export highlights");
+        gtk_file_dialog_set_title (dlg, "Exportar citas");
         gtk_file_dialog_set_initial_name (dlg, "highlights.csv");
     }
     gtk_file_dialog_save (dlg, GTK_WINDOW (state->window), NULL,
@@ -4058,7 +4152,7 @@ refresh_documents (CualiAppState *state)
       gtk_widget_add_css_class (delete_btn, "flat");
       gtk_widget_add_css_class (delete_btn, "destructive-action");
       gtk_widget_set_valign (delete_btn, GTK_ALIGN_CENTER);
-      gtk_widget_set_tooltip_text (delete_btn, "Delete this document from project");
+      set_control_label (delete_btn, "Borrar este documento del proyecto");
       g_object_set_data (G_OBJECT (row), "doc-id", GINT_TO_POINTER (id));
       g_object_set_data (G_OBJECT (row), "app-state", state);
       g_signal_connect (delete_btn, "clicked", G_CALLBACK (on_delete_doc_clicked), row);
@@ -4083,7 +4177,7 @@ refresh_documents (CualiAppState *state)
       gtk_list_box_row_set_activatable (GTK_LIST_BOX_ROW (empty_row), FALSE);
       gtk_list_box_row_set_selectable (GTK_LIST_BOX_ROW (empty_row), FALSE);
       GtkWidget *status_page = adw_status_page_new ();
-      adw_status_page_set_title (ADW_STATUS_PAGE (status_page), "No documents");
+      adw_status_page_set_title (ADW_STATUS_PAGE (status_page), "Aún no hay documentos");
       adw_status_page_set_icon_name (ADW_STATUS_PAGE (status_page), "document-open-symbolic");
       gtk_list_box_row_set_child (GTK_LIST_BOX_ROW (empty_row), status_page);
       gtk_list_box_append (GTK_LIST_BOX (state->doc_list), empty_row);
@@ -4102,6 +4196,19 @@ on_doc_row_selected (GtkListBox    *listbox,
   gpointer id_ptr = g_object_get_data (G_OBJECT (row), "doc-id");
   if (!id_ptr) return;
   int id = GPOINTER_TO_INT (id_ptr);
+  if (id != state->current_document_id && state->is_editing &&
+      state->has_unsaved_changes && !save_document (state)) {
+      GtkListBoxRow *previous = NULL;
+      for (int i = 0; (previous = gtk_list_box_get_row_at_index (listbox, i)); i++) {
+          if (GPOINTER_TO_INT (g_object_get_data (G_OBJECT (previous), "doc-id")) ==
+              state->current_document_id)
+              break;
+      }
+      g_signal_handlers_block_by_func (listbox, on_doc_row_selected, state);
+      gtk_list_box_select_row (listbox, previous);
+      g_signal_handlers_unblock_by_func (listbox, on_doc_row_selected, state);
+      return;
+  }
   const char *name = g_object_get_data (G_OBJECT (row), "doc-name");
   char *contents = db_document_get_contents (id);
   load_document (state, id, name, contents);
@@ -4176,6 +4283,16 @@ add_to_recent (const char *path, int doc_id)
 static void open_project_at_path (CualiAppState *state, const char *path, int doc_id);
 
 static void
+show_project_open_error (CualiAppState *state)
+{
+    AdwAlertDialog *dialog = ADW_ALERT_DIALOG (adw_alert_dialog_new (
+        "No se pudo abrir el proyecto",
+        "Selecciona una base SQLite de Cuali o Taguette con permiso de escritura y vuelve a intentarlo."));
+    adw_alert_dialog_add_response (dialog, "close", "Cerrar");
+    adw_dialog_present (ADW_DIALOG (dialog), state->window);
+}
+
+static void
 on_recent_row_selected (GtkListBox *listbox, GtkListBoxRow *row, gpointer user_data)
 {
     if (!row) return;
@@ -4244,6 +4361,7 @@ populate_recent_list (CualiAppState *state)
 static void
 open_project_at_path (CualiAppState *state, const char *path, int doc_id)
 {
+    if (!prepare_project_switch (state)) return;
     if (db_init (path)) {
       state->current_project_id = db_project_get_first_id ();
       state->last_document_id = doc_id;
@@ -4260,6 +4378,7 @@ open_project_at_path (CualiAppState *state, const char *path, int doc_id)
       add_to_recent (path, doc_id);
     } else {
         g_printerr("Failed to initialize database at %s\n", path);
+        show_project_open_error (state);
     }
 }
 
@@ -4337,9 +4456,24 @@ on_project_created (GObject *source_object, GAsyncResult *res, gpointer user_dat
   GFile *file = gtk_file_dialog_save_finish (dialog, res, NULL);
   if (file != NULL) {
     char *path = g_file_get_path (file);
-    if (db_init (path)) {
-      db_project_add ("Nuevo Proyecto", "");
-      open_project_at_path (state, path, -1);
+    if (!prepare_project_switch (state)) {
+      g_free (path);
+      g_object_unref (file);
+      return;
+    }
+    if (path && g_file_test (path, G_FILE_TEST_EXISTS)) {
+      AdwAlertDialog *exists = ADW_ALERT_DIALOG (adw_alert_dialog_new (
+          "El archivo de proyecto ya existe",
+          "Abre el proyecto existente o elige otro nombre para crear uno nuevo."));
+      adw_alert_dialog_add_response (exists, "close", "Cerrar");
+      adw_dialog_present (ADW_DIALOG (exists), state->window);
+    } else if (db_init (path)) {
+      if (db_project_add ("Nuevo Proyecto", ""))
+          open_project_at_path (state, path, -1);
+      else
+          show_project_open_error (state);
+    } else {
+      show_project_open_error (state);
     }
     g_free (path);
     g_object_unref (file);
@@ -4795,8 +4929,8 @@ on_vim_key_pressed(GtkEventControllerKey *controller,
         static const char open_brackets[]  = "({[";
         static const char close_brackets[] = ")}]";
         gunichar ch = gtk_text_iter_get_char(&iter);
-        char *open_pos  = strchr(open_brackets,  (char)ch);
-        char *close_pos = strchr(close_brackets, (char)ch);
+        const char *open_pos  = strchr(open_brackets,  (char)ch);
+        const char *close_pos = strchr(close_brackets, (char)ch);
         if (open_pos) {
             int idx = open_pos - open_brackets;
             char open_c = open_brackets[idx], close_c = close_brackets[idx];
@@ -4959,7 +5093,7 @@ void window_init_with_file(GtkApplication *app, const char *path) {
 
     GtkWidget *window = adw_application_window_new(app);
     state->window = window;
-    gtk_window_set_title(GTK_WINDOW(window), "Cuali GTK");
+    gtk_window_set_title(GTK_WINDOW(window), "Cuali");
     gtk_window_set_default_size(GTK_WINDOW(window), 1100, 800);
     g_signal_connect (window, "close-request", G_CALLBACK (on_window_close_request), state);
     g_signal_connect (window, "destroy", G_CALLBACK (on_window_destroy), state);
@@ -4973,29 +5107,33 @@ void window_init_with_file(GtkApplication *app, const char *path) {
     GtkWidget *welcome_view = adw_toolbar_view_new ();
     adw_view_stack_add_named (ADW_VIEW_STACK (state->root_stack), welcome_view, "welcome");
     
-    GtkWidget *welcome_header = adw_header_bar_new ();
-    adw_toolbar_view_add_top_bar (ADW_TOOLBAR_VIEW (welcome_view), welcome_header);
+    if (!cuali_decorations_use_system ()) {
+        GtkWidget *welcome_header = adw_header_bar_new ();
+        adw_toolbar_view_add_top_bar (ADW_TOOLBAR_VIEW (welcome_view), welcome_header);
+    }
 
     GtkWidget *status_page = adw_status_page_new ();
-    adw_status_page_set_title (ADW_STATUS_PAGE (status_page), "Welcome to Cuali");
+    adw_status_page_set_title (ADW_STATUS_PAGE (status_page), "Bienvenido a Cuali");
+    adw_status_page_set_description (ADW_STATUS_PAGE (status_page),
+                                     "Organiza documentos, citas, códigos y notas de investigación.");
     adw_status_page_set_icon_name (ADW_STATUS_PAGE (status_page), "org.cuali.CualiGTK");
     adw_toolbar_view_set_content (ADW_TOOLBAR_VIEW (welcome_view), status_page);
 
     GtkWidget *btns_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 10);
     adw_status_page_set_child (ADW_STATUS_PAGE (status_page), btns_box);
 
-    GtkWidget *open_btn = gtk_button_new_with_label ("Open existing project");
+    GtkWidget *open_btn = gtk_button_new_with_label ("Abrir proyecto");
     gtk_widget_add_css_class (open_btn, "suggested-action");
     gtk_widget_add_css_class (open_btn, "pill");
     gtk_widget_set_halign (open_btn, GTK_ALIGN_CENTER);
-    gtk_widget_set_tooltip_text (open_btn, "Open an existing .cuali project file");
+    gtk_widget_set_tooltip_text (open_btn, "Abrir una base de datos SQLite de Cuali o Taguette");
     g_signal_connect (open_btn, "clicked", G_CALLBACK (on_open_project_clicked), state);
     gtk_box_append (GTK_BOX (btns_box), open_btn);
 
-    GtkWidget *new_btn = gtk_button_new_with_label ("Create new project");
+    GtkWidget *new_btn = gtk_button_new_with_label ("Crear proyecto");
     gtk_widget_add_css_class (new_btn, "pill");
     gtk_widget_set_halign (new_btn, GTK_ALIGN_CENTER);
-    gtk_widget_set_tooltip_text (new_btn, "Start a new qualitative research project");
+    gtk_widget_set_tooltip_text (new_btn, "Crear un proyecto de investigación cualitativa");
     g_signal_connect (new_btn, "clicked", G_CALLBACK (on_new_project_clicked), state);
     gtk_box_append (GTK_BOX (btns_box), new_btn);
 
@@ -5003,7 +5141,7 @@ void window_init_with_file(GtkApplication *app, const char *path) {
     gtk_widget_set_margin_top (recent_box, 30);
     gtk_box_append (GTK_BOX (btns_box), recent_box);
     
-    GtkWidget *recent_label = gtk_label_new ("Recent projects");
+    GtkWidget *recent_label = gtk_label_new ("Proyectos recientes");
     gtk_widget_add_css_class (recent_label, "sidebar-title");
     gtk_box_append (GTK_BOX (recent_box), recent_label);
     
@@ -5032,16 +5170,18 @@ void window_init_with_file(GtkApplication *app, const char *path) {
     adw_toast_overlay_set_child (ADW_TOAST_OVERLAY (toast_overlay), main_view_box);
 
     GtkWidget *header_bar = adw_header_bar_new();
+    if (cuali_decorations_use_system ()) {
+        adw_header_bar_set_show_start_title_buttons (ADW_HEADER_BAR (header_bar), FALSE);
+        adw_header_bar_set_show_end_title_buttons (ADW_HEADER_BAR (header_bar), FALSE);
+    }
     adw_toolbar_view_add_top_bar (ADW_TOOLBAR_VIEW (main_toolbar_view), header_bar);
     
-    GtkWidget *back_btn = create_resource_icon_button ("resource:///org/cuali/icons/scalable/actions/go-previous-symbolic.svg");
+    GtkWidget *back_btn = create_icon_button ("go-previous-symbolic", "Volver al inicio");
     adw_header_bar_pack_start (ADW_HEADER_BAR (header_bar), back_btn);
-    gtk_widget_set_tooltip_text (back_btn, "Go back to welcome screen");
     g_signal_connect (back_btn, "clicked", G_CALLBACK (on_back_to_welcome_clicked), state);
 
-    GtkWidget *open_button = create_resource_icon_button ("resource:///org/cuali/icons/scalable/status/folder-open-symbolic.svg");
+    GtkWidget *open_button = create_icon_button ("folder-open-symbolic", "Abrir otro proyecto");
     adw_header_bar_pack_start (ADW_HEADER_BAR (header_bar), open_button);
-    gtk_widget_set_tooltip_text (open_button, "Open another project");
     g_signal_connect (open_button, "clicked", G_CALLBACK (on_open_project_clicked), state);
 
     state->vim_mode_label = gtk_label_new("");
@@ -5051,9 +5191,8 @@ void window_init_with_file(GtkApplication *app, const char *path) {
     gtk_widget_set_visible(state->vim_mode_label, FALSE);
     adw_header_bar_pack_end(ADW_HEADER_BAR(header_bar), state->vim_mode_label);
 
-    GtkWidget *add_button = create_resource_icon_button ("resource:///org/cuali/icons/scalable/actions/list-add-symbolic.svg");
+    GtkWidget *add_button = create_icon_button ("list-add-symbolic", "Importar documento PDF o de texto");
     adw_header_bar_pack_start (ADW_HEADER_BAR (header_bar), add_button);
-    gtk_widget_set_tooltip_text (add_button, "Import a new document (PDF or Text)");
     g_signal_connect (add_button, "clicked", G_CALLBACK (on_add_button_clicked), state);
 
     state->view_stack = adw_view_stack_new ();
@@ -5070,14 +5209,12 @@ void window_init_with_file(GtkApplication *app, const char *path) {
     gtk_box_append (GTK_BOX (main_view_box), switcher_bar);
     g_object_bind_property (view_switcher_title, "title-visible", switcher_bar, "reveal", G_BINDING_SYNC_CREATE);
 
-    GtkWidget *hl_button = create_resource_icon_button ("resource:///org/cuali/icons/scalable/actions/format-text-underline-symbolic.svg");
+    GtkWidget *hl_button = create_icon_button ("format-text-underline-symbolic", "Crear cita con el texto seleccionado (Ctrl+B)");
     adw_header_bar_pack_start (ADW_HEADER_BAR (header_bar), hl_button);
-    gtk_widget_set_tooltip_text (hl_button, "Highlight selected text (Ctrl+B)");
     g_signal_connect (hl_button, "clicked", G_CALLBACK (on_highlight_button_clicked), state);
     
-    state->edit_toggle = create_resource_icon_button ("resource:///org/cuali/icons/scalable/actions/document-edit-symbolic.svg");
+    state->edit_toggle = create_icon_button ("document-edit-symbolic", "Editar documento (Ctrl+E)");
     adw_header_bar_pack_start (ADW_HEADER_BAR (header_bar), state->edit_toggle);
-    gtk_widget_set_tooltip_text (state->edit_toggle, "Toggle edit mode (Ctrl+E)");
     g_signal_connect (state->edit_toggle, "clicked", G_CALLBACK (on_edit_toggle_clicked), state);
     gtk_widget_set_visible (state->edit_toggle, TRUE);
 
@@ -5085,65 +5222,63 @@ void window_init_with_file(GtkApplication *app, const char *path) {
     gtk_widget_set_visible (state->save_indicator, FALSE);
     gtk_widget_set_margin_start (state->save_indicator, 6);
     gtk_widget_set_margin_end (state->save_indicator, 6);
-    // adw_header_bar_pack_start (ADW_HEADER_BAR (header_bar), state->save_indicator);
+    gtk_widget_add_css_class (state->save_indicator, "dim-label");
+    adw_header_bar_pack_start (ADW_HEADER_BAR (header_bar), state->save_indicator);
     /* Primary menu (gear) */
     GtkWidget *menu_btn = gtk_menu_button_new ();
     gtk_widget_add_css_class (menu_btn, "flat");
     
-    GFile *menu_file = g_file_new_for_uri ("resource:///org/cuali/icons/scalable/actions/open-menu-symbolic.svg");
-    GIcon *menu_gicon = g_file_icon_new (menu_file);
-    g_object_unref (menu_file);
-    GtkWidget *menu_img = gtk_image_new_from_gicon (menu_gicon);
-    g_object_unref (menu_gicon);
-    gtk_menu_button_set_child (GTK_MENU_BUTTON (menu_btn), menu_img);
+    gtk_menu_button_set_icon_name (GTK_MENU_BUTTON (menu_btn), "open-menu-symbolic");
     
-    gtk_widget_set_tooltip_text (menu_btn, "Main menu");
+    gtk_widget_set_tooltip_text (menu_btn, "Menú principal");
+    gtk_accessible_update_property (GTK_ACCESSIBLE (menu_btn),
+                                    GTK_ACCESSIBLE_PROPERTY_LABEL, "Menú principal", -1);
 
     GtkWidget *menu_popover = gtk_popover_new ();
     gtk_popover_set_autohide(GTK_POPOVER(menu_popover), TRUE);
     GtkWidget *menu_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
 
-    GtkWidget *about_item = gtk_button_new_with_label ("About Cuali");
+    GtkWidget *about_item = gtk_button_new_with_label ("Acerca de Cuali");
     gtk_widget_set_halign (about_item, GTK_ALIGN_START);
     gtk_widget_add_css_class(about_item, "flat");
-    gtk_widget_set_tooltip_text (about_item, "View application information");
+    gtk_widget_set_tooltip_text (about_item, "Información de la aplicación");
     g_signal_connect (about_item, "clicked", G_CALLBACK (on_about_clicked), state);
     gtk_box_append (GTK_BOX (menu_box), about_item);
 
-    GtkWidget *shortcuts_item = gtk_button_new_with_label ("Keyboard Shortcuts");
+    GtkWidget *shortcuts_item = gtk_button_new_with_label ("Atajos de teclado");
     gtk_widget_set_halign (shortcuts_item, GTK_ALIGN_START);
     gtk_widget_add_css_class(shortcuts_item, "flat");
-    gtk_widget_set_tooltip_text (shortcuts_item, "View keyboard shortcuts");
+    gtk_widget_set_tooltip_text (shortcuts_item, "Ver atajos de teclado");
     g_signal_connect (shortcuts_item, "clicked", G_CALLBACK (on_shortcuts_clicked), state);
     gtk_box_append (GTK_BOX (menu_box), shortcuts_item);
 
-    GtkWidget *export_item = gtk_button_new_with_label ("Export highlights (CSV)");
+    GtkWidget *export_item = gtk_button_new_with_label ("Exportar citas (CSV)");
     gtk_widget_set_halign (export_item, GTK_ALIGN_START);
     gtk_widget_add_css_class (export_item, "flat");
     g_signal_connect (export_item, "clicked", G_CALLBACK (on_export_csv_clicked), state);
     gtk_box_append (GTK_BOX (menu_box), export_item);
 
-    GtkWidget *export_cb_item = gtk_button_new_with_label ("Export codebook (CSV)");
+    GtkWidget *export_cb_item = gtk_button_new_with_label ("Exportar libro de códigos (CSV)");
     gtk_widget_set_halign (export_cb_item, GTK_ALIGN_START);
     gtk_widget_add_css_class (export_cb_item, "flat");
     g_signal_connect (export_cb_item, "clicked", G_CALLBACK (on_export_codebook_clicked), state);
     gtk_box_append (GTK_BOX (menu_box), export_cb_item);
 
-    GtkWidget *export_thm_item = gtk_button_new_with_label ("Export thematic table (HTML) 🛈");
-    gtk_widget_set_tooltip_text(export_thm_item, "Calcula la frecuencia real de citas únicas por tema, evitando contar un mismo párrafo dos veces si tiene múltiples etiquetas del mismo tema.");
+    GtkWidget *export_thm_item = gtk_button_new_with_label ("Exportar tabla temática (HTML)");
+    gtk_widget_set_tooltip_text(export_thm_item, "Cuenta cada cita una vez por tema, aunque tenga varios códigos de ese tema.");
     gtk_widget_set_halign (export_thm_item, GTK_ALIGN_START);
     gtk_widget_add_css_class (export_thm_item, "flat");
     g_signal_connect (export_thm_item, "clicked", G_CALLBACK (on_export_thematic_clicked), state);
     gtk_box_append (GTK_BOX (menu_box), export_thm_item);
 
-    GtkWidget *clear_tags_item = gtk_button_new_with_label ("Clear all highlights & tags");
+    GtkWidget *clear_tags_item = gtk_button_new_with_label ("Borrar todas las citas y códigos");
     gtk_widget_set_halign (clear_tags_item, GTK_ALIGN_START);
     gtk_widget_add_css_class(clear_tags_item, "destructive-action");
     gtk_widget_add_css_class(clear_tags_item, "flat");
     g_signal_connect (clear_tags_item, "clicked", G_CALLBACK (on_clear_tags_clicked), state);
     gtk_box_append (GTK_BOX (menu_box), clear_tags_item);
 
-    GtkWidget *clear_proj_item = gtk_button_new_with_label ("Clear project completely");
+    GtkWidget *clear_proj_item = gtk_button_new_with_label ("Vaciar todo el proyecto");
     gtk_widget_set_halign (clear_proj_item, GTK_ALIGN_START);
     gtk_widget_add_css_class(clear_proj_item, "destructive-action");
     gtk_widget_add_css_class(clear_proj_item, "flat");
@@ -5157,28 +5292,28 @@ void window_init_with_file(GtkApplication *app, const char *path) {
     /* --- Pestaña 1: Información --- */
     GtkWidget *info_page = adw_preferences_page_new ();
     AdwViewStackPage *page;
-    page = adw_view_stack_add_titled (ADW_VIEW_STACK (state->view_stack), info_page, "info", "Information");
+    page = adw_view_stack_add_titled (ADW_VIEW_STACK (state->view_stack), info_page, "info", "Información");
     adw_view_stack_page_set_icon_name (page, "cuali-info-symbolic");
     
     GtkWidget *info_group = adw_preferences_group_new ();
-    adw_preferences_group_set_title (ADW_PREFERENCES_GROUP (info_group), "Project metadata");
+    adw_preferences_group_set_title (ADW_PREFERENCES_GROUP (info_group), "Datos del proyecto");
     adw_preferences_page_add (ADW_PREFERENCES_PAGE (info_page), ADW_PREFERENCES_GROUP (info_group));
     
     GtkWidget *name_row = adw_entry_row_new ();
-    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (name_row), "Project name");
+    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (name_row), "Nombre del proyecto");
     state->project_name_entry = name_row;
     adw_preferences_group_add (ADW_PREFERENCES_GROUP (info_group), name_row);
     g_signal_connect (name_row, "changed", G_CALLBACK (on_project_info_changed), state);
 
     GtkWidget *desc_row = adw_entry_row_new ();
-    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (desc_row), "Description");
+    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (desc_row), "Descripción");
     state->project_desc_entry = desc_row;
     adw_preferences_group_add (ADW_PREFERENCES_GROUP (info_group), desc_row);
     g_signal_connect (desc_row, "changed", G_CALLBACK (on_project_info_changed), state);
 
 
     GtkWidget *stats_group = adw_preferences_group_new ();
-    adw_preferences_group_set_title (ADW_PREFERENCES_GROUP (stats_group), "Statistics");
+    adw_preferences_group_set_title (ADW_PREFERENCES_GROUP (stats_group), "Estadísticas");
     adw_preferences_page_add (ADW_PREFERENCES_PAGE (info_page), ADW_PREFERENCES_GROUP (stats_group));
 
     state->stat_docs_row       = adw_action_row_new ();
@@ -5186,10 +5321,10 @@ void window_init_with_file(GtkApplication *app, const char *path) {
     state->stat_highlights_row = adw_action_row_new ();
     state->stat_coverage_row   = adw_action_row_new ();
 
-    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (state->stat_docs_row),       "Documents");
-    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (state->stat_tags_row),       "Tags");
-    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (state->stat_highlights_row), "Coded segments");
-    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (state->stat_coverage_row),   "Coverage");
+    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (state->stat_docs_row),       "Documentos");
+    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (state->stat_tags_row),       "Códigos");
+    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (state->stat_highlights_row), "Citas guardadas");
+    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (state->stat_coverage_row),   "Texto citado");
 
     adw_preferences_group_add (ADW_PREFERENCES_GROUP (stats_group), state->stat_docs_row);
     adw_preferences_group_add (ADW_PREFERENCES_GROUP (stats_group), state->stat_tags_row);
@@ -5198,7 +5333,7 @@ void window_init_with_file(GtkApplication *app, const char *path) {
 
     /* --- Pestaña 2: Documentos --- */
     GtkWidget *analysis_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
-    page = adw_view_stack_add_titled (ADW_VIEW_STACK (state->view_stack), analysis_box, "analysis", "Documents");
+    page = adw_view_stack_add_titled (ADW_VIEW_STACK (state->view_stack), analysis_box, "analysis", "Documentos");
     adw_view_stack_page_set_icon_name (page, "cuali-docs-symbolic");
     
     GtkWidget *split_view = adw_overlay_split_view_new();
@@ -5211,7 +5346,7 @@ void window_init_with_file(GtkApplication *app, const char *path) {
     
     /* ── Document filter ── */
     state->doc_filter_entry = gtk_search_entry_new ();
-    gtk_search_entry_set_placeholder_text (GTK_SEARCH_ENTRY (state->doc_filter_entry), "Filter documents…");
+    gtk_search_entry_set_placeholder_text (GTK_SEARCH_ENTRY (state->doc_filter_entry), "Filtrar documentos…");
     gtk_widget_set_margin_start (state->doc_filter_entry, 8);
     gtk_widget_set_margin_end (state->doc_filter_entry, 8);
     gtk_widget_set_margin_top (state->doc_filter_entry, 8);
@@ -5236,7 +5371,7 @@ void window_init_with_file(GtkApplication *app, const char *path) {
     gtk_box_append(GTK_BOX(sidebar_box), tag_entry_box);
 
     GtkWidget *tag_entry = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(tag_entry), "+ New tag…");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(tag_entry), "Nuevo código…");
     gtk_widget_set_hexpand(tag_entry, TRUE);
     g_signal_connect(tag_entry, "activate", G_CALLBACK(on_sidebar_new_tag_activated), state);
     gtk_box_append(GTK_BOX(tag_entry_box), tag_entry);
@@ -5283,20 +5418,20 @@ void window_init_with_file(GtkApplication *app, const char *path) {
     gtk_button_set_child (GTK_BUTTON (doc_toggle_btn), doc_toggle_icon);
     gtk_widget_add_css_class (doc_toggle_btn, "flat");
     gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (doc_toggle_btn), TRUE);
-    gtk_widget_set_tooltip_text (doc_toggle_btn, "Show/hide documents sidebar");
+    set_control_label (doc_toggle_btn, "Mostrar u ocultar documentos y códigos");
     gtk_box_append (GTK_BOX (doc_toolbar), doc_toggle_btn);
     g_signal_connect (doc_toggle_btn, "toggled", G_CALLBACK (on_doc_sidebar_toggle), split_view);
 
     GtkWidget *zoom_out_btn = gtk_button_new_from_icon_name ("zoom-out-symbolic");
     gtk_widget_add_css_class (zoom_out_btn, "flat");
     gtk_widget_set_margin_start (zoom_out_btn, 12);
-    gtk_widget_set_tooltip_text (zoom_out_btn, "Zoom out");
+    set_control_label (zoom_out_btn, "Reducir tamaño del texto");
     gtk_box_append (GTK_BOX (doc_toolbar), zoom_out_btn);
     g_signal_connect (zoom_out_btn, "clicked", G_CALLBACK (on_zoom_out_clicked), state);
 
     GtkWidget *zoom_in_btn = gtk_button_new_from_icon_name ("zoom-in-symbolic");
     gtk_widget_add_css_class (zoom_in_btn, "flat");
-    gtk_widget_set_tooltip_text (zoom_in_btn, "Zoom in");
+    set_control_label (zoom_in_btn, "Aumentar tamaño del texto");
     gtk_box_append (GTK_BOX (doc_toolbar), zoom_in_btn);
     g_signal_connect (zoom_in_btn, "clicked", G_CALLBACK (on_zoom_in_clicked), state);
 
@@ -5313,7 +5448,7 @@ void window_init_with_file(GtkApplication *app, const char *path) {
     gtk_widget_set_margin_bottom (search_box, 6);
 
     state->search_entry = gtk_search_entry_new ();
-    gtk_search_entry_set_placeholder_text (GTK_SEARCH_ENTRY (state->search_entry), "Search in document…");
+    gtk_search_entry_set_placeholder_text (GTK_SEARCH_ENTRY (state->search_entry), "Buscar en documento…");
     gtk_widget_set_hexpand (state->search_entry, TRUE);
     gtk_search_bar_set_child (GTK_SEARCH_BAR (state->search_bar), search_box);
     gtk_search_bar_connect_entry (GTK_SEARCH_BAR (state->search_bar), GTK_EDITABLE (state->search_entry));
@@ -5321,13 +5456,13 @@ void window_init_with_file(GtkApplication *app, const char *path) {
 
     GtkWidget *search_prev = gtk_button_new_from_icon_name ("go-up-symbolic");
     gtk_widget_add_css_class (search_prev, "flat");
-    gtk_widget_set_tooltip_text (search_prev, "Previous match (Shift+Enter)");
+    set_control_label (search_prev, "Coincidencia anterior (Mayús+Intro)");
     g_signal_connect (search_prev, "clicked", G_CALLBACK (on_search_prev_clicked), state);
     gtk_box_append (GTK_BOX (search_box), search_prev);
 
     GtkWidget *search_next = gtk_button_new_from_icon_name ("go-down-symbolic");
     gtk_widget_add_css_class (search_next, "flat");
-    gtk_widget_set_tooltip_text (search_next, "Next match (Enter)");
+    set_control_label (search_next, "Coincidencia siguiente (Intro)");
     g_signal_connect (search_next, "clicked", G_CALLBACK (on_search_next_clicked), state);
     gtk_box_append (GTK_BOX (search_box), search_next);
 
@@ -5434,7 +5569,7 @@ void window_init_with_file(GtkApplication *app, const char *path) {
 
     /* --- Pestaña: Revisión --- */
     GtkWidget *revision_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
-    page = adw_view_stack_add_titled (ADW_VIEW_STACK (state->view_stack), revision_box, "revision", "Revision");
+    page = adw_view_stack_add_titled (ADW_VIEW_STACK (state->view_stack), revision_box, "revision", "Revisión");
     adw_view_stack_page_set_icon_name (page, "document-edit-symbolic");
 
     GtkWidget *rev_split_view = adw_overlay_split_view_new();
@@ -5460,7 +5595,7 @@ void window_init_with_file(GtkApplication *app, const char *path) {
     gtk_box_append (GTK_BOX (rev_sidebar), filter_hbox);
 
     state->revision_doc_filter_btn = gtk_menu_button_new ();
-    gtk_menu_button_set_label (GTK_MENU_BUTTON (state->revision_doc_filter_btn), "All documents");
+    gtk_menu_button_set_label (GTK_MENU_BUTTON (state->revision_doc_filter_btn), "Todos los documentos");
     gtk_widget_set_hexpand (state->revision_doc_filter_btn, TRUE);
     gtk_box_append (GTK_BOX (filter_hbox), state->revision_doc_filter_btn);
 
@@ -5716,18 +5851,18 @@ void window_init_with_file(GtkApplication *app, const char *path) {
 
     /* --- Pestaña 3: Resultados --- */
     GtkWidget *results_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
-    page = adw_view_stack_add_titled (ADW_VIEW_STACK (state->view_stack), results_box, "results", "Results");
+    page = adw_view_stack_add_titled (ADW_VIEW_STACK (state->view_stack), results_box, "results", "Resultados");
     adw_view_stack_page_set_icon_name (page, "cuali-results-symbolic");
 
     
     /* --- Pestaña 4: Gestor de Etiquetas --- */
     GtkWidget *tag_manager_view = create_tag_manager_view(state);
-    page = adw_view_stack_add_titled (ADW_VIEW_STACK (state->view_stack), tag_manager_view, "tag_manager", "Tag Manager");
+    page = adw_view_stack_add_titled (ADW_VIEW_STACK (state->view_stack), tag_manager_view, "tag_manager", "Códigos");
     adw_view_stack_page_set_icon_name (page, "view-list-symbolic");
 
     /* 5. Visualizations View */
     GtkWidget *viz_view = create_visualizations_view(state);
-    page = adw_view_stack_add_titled (ADW_VIEW_STACK (state->view_stack), viz_view, "visualizations", "Visualizations");
+    page = adw_view_stack_add_titled (ADW_VIEW_STACK (state->view_stack), viz_view, "visualizations", "Visualizaciones");
     adw_view_stack_page_set_icon_name (page, "view-grid-symbolic");
 
     GtkWidget *res_split_view = adw_overlay_split_view_new();
@@ -5740,7 +5875,7 @@ void window_init_with_file(GtkApplication *app, const char *path) {
     gtk_widget_set_size_request (res_sidebar, 250, -1);
     adw_overlay_split_view_set_sidebar(ADW_OVERLAY_SPLIT_VIEW(res_split_view), res_sidebar);
 
-    GtkWidget *stats_title = gtk_label_new("Statistics");
+    GtkWidget *stats_title = gtk_label_new("Códigos y frecuencias");
     gtk_widget_add_css_class (stats_title, "sidebar-title");
     gtk_widget_set_halign (stats_title, GTK_ALIGN_START);
     gtk_widget_set_margin_start (stats_title, 12);
@@ -5802,14 +5937,14 @@ void window_init_with_file(GtkApplication *app, const char *path) {
     gtk_button_set_child (GTK_BUTTON (res_toggle_btn), toggle_icon);
     gtk_widget_add_css_class (res_toggle_btn, "flat");
     gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (res_toggle_btn), TRUE);
-    gtk_widget_set_tooltip_text (res_toggle_btn, "Show/hide filters sidebar");
+    set_control_label (res_toggle_btn, "Mostrar u ocultar filtros");
     gtk_box_append (GTK_BOX (res_toolbar), res_toggle_btn);
     g_signal_connect (res_toggle_btn, "toggled",
                       G_CALLBACK (on_res_sidebar_toggle),
                       res_split_view);
 
     state->results_search_entry = gtk_search_entry_new ();
-    gtk_search_entry_set_placeholder_text (GTK_SEARCH_ENTRY (state->results_search_entry), "Search in results...");
+    gtk_search_entry_set_placeholder_text (GTK_SEARCH_ENTRY (state->results_search_entry), "Buscar en resultados…");
     gtk_widget_set_margin_start (state->results_search_entry, 12);
     gtk_widget_set_hexpand (state->results_search_entry, TRUE);
     g_signal_connect (state->results_search_entry, "search-changed", G_CALLBACK (on_results_search_changed), state);
@@ -5821,19 +5956,19 @@ void window_init_with_file(GtkApplication *app, const char *path) {
     
     GtkWidget *res_zoom_out = gtk_button_new_from_icon_name ("zoom-out-symbolic");
     gtk_widget_add_css_class (res_zoom_out, "flat");
-    gtk_widget_set_tooltip_text (res_zoom_out, "Zoom out");
+    set_control_label (res_zoom_out, "Reducir tamaño del texto");
     g_signal_connect (res_zoom_out, "clicked", G_CALLBACK (on_zoom_out_clicked), state);
     gtk_box_append (GTK_BOX (res_zoom_box), res_zoom_out);
     
     GtkWidget *res_zoom_in = gtk_button_new_from_icon_name ("zoom-in-symbolic");
     gtk_widget_add_css_class (res_zoom_in, "flat");
-    gtk_widget_set_tooltip_text (res_zoom_in, "Zoom in");
+    set_control_label (res_zoom_in, "Aumentar tamaño del texto");
     g_signal_connect (res_zoom_in, "clicked", G_CALLBACK (on_zoom_in_clicked), state);
     gtk_box_append (GTK_BOX (res_zoom_box), res_zoom_in);
 
     GtkWidget *res_copy_all_btn = gtk_button_new_from_icon_name ("edit-copy-symbolic");
     gtk_widget_add_css_class (res_copy_all_btn, "flat");
-    gtk_widget_set_tooltip_text (res_copy_all_btn, "Copiar todos los segmentos filtrados");
+    set_control_label (res_copy_all_btn, "Copiar todas las citas filtradas");
     g_signal_connect (res_copy_all_btn, "clicked", G_CALLBACK (on_copy_all_results_clicked), state);
     gtk_box_append (GTK_BOX (res_zoom_box), res_copy_all_btn);
 

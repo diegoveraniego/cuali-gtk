@@ -129,12 +129,17 @@ Caso INSERT (delta > 0):
   - Highlights que CONTIENEN el punto de edición (start < from_offset <= end):
       solo end_offset += delta
 
-Caso DELETE (delta < 0):
-  - Igual: todos los que empiezan después del punto borrado se desplazan hacia atrás
-  - Los que contenían el rango borrado encogen su end_offset
+Caso DELETE del rango [inicio, fin), con delta = inicio - fin:
+  - Fragmentos completamente anteriores: sin cambios.
+  - Fragmentos completamente posteriores: start_offset y end_offset += delta.
+  - Fragmentos que contienen todo el rango borrado: solo end_offset += delta.
+  - Fragmentos que empiezan o terminan dentro del rango borrado: el límite
+    afectado se ajusta a inicio y el otro se desplaza si corresponde.
+  - Fragmentos completamente borrados: se conserva su cita, memo y códigos,
+    pero el rango queda vacío [inicio, inicio) para revisión humana.
 ```
 
-Esto garantiza que al corregir errores de transcripción, los resaltados existentes no se "descuadran".
+Las modificaciones dentro de una cita pueden dejar su `snippet` desactualizado. Al volver a abrir el documento, Cuali comprueba texto y offsets antes de dibujar el resaltado; si no coinciden, informa el número de citas desalineadas y mantiene sus datos en Resultados para revisión humana.
 
 ### ⚠️ Advertencia crítica para IAs que inserten highlights via SQL
 
